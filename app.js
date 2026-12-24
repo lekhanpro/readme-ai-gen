@@ -4,8 +4,7 @@ const output = document.getElementById("markdown-output");
 const previewSurface = document.getElementById("preview-surface");
 const statusPill = document.getElementById("status-pill");
 const errorBox = document.getElementById("error-box");
-const summaryGrid = document.getElementById("summary-grid");
-const selectionBoard = document.getElementById("selection-board");
+const noticeBox = document.getElementById("notice-box");
 const providerHealth = document.getElementById("provider-health");
 const copyButton = document.getElementById("copy-button");
 const downloadButton = document.getElementById("download-button");
@@ -15,9 +14,6 @@ const customColorInput = document.getElementById("custom-color");
 const modeInput = document.getElementById("mode");
 const providerInput = document.getElementById("llm");
 const repoUrlInput = document.getElementById("repo-url");
-const toneInput = document.getElementById("tone");
-const outputLengthInput = document.getElementById("output_length");
-const headerTypeInput = document.getElementById("header_type");
 const lineCountEl = document.getElementById("line-count");
 const outputPanes = document.getElementById("output-panes");
 
@@ -53,15 +49,32 @@ const SECTION_PRESETS = {
 };
 
 let latestMarkdown = "";
-let currentViewMode = "markdown";
+let activePreset = "showcase";
+let sectionsMode = null;
+let providerChosen = false;
 
 /* ===== SETTINGS TABS ===== */
-settingsTabs.forEach((tab) => {
-  tab.addEventListener("click", () => {
-    settingsTabs.forEach((t) => t.classList.toggle("active", t === tab));
-    settingsPanes.forEach((p) => {
-      p.classList.toggle("is-hidden", p.dataset.stabPane !== tab.dataset.stab);
-    });
+function showSettingsTab(name, focus = false) {
+  settingsTabs.forEach((tab) => {
+    const active = tab.dataset.stab === name;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    if (active && focus) tab.focus();
+  });
+  settingsPanes.forEach((pane) => {
+    pane.classList.toggle("is-hidden", pane.dataset.stabPane !== name);
+  });
+}
+
+settingsTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => showSettingsTab(tab.dataset.stab));
+  tab.addEventListener("keydown", (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const next = settingsTabs[(index + step + settingsTabs.length) % settingsTabs.length];
+    showSettingsTab(next.dataset.stab, true);
   });
 });
 
@@ -71,25 +84,9 @@ function setStatus(state, text) {
   statusPill.textContent = text;
 }
 
-function setSummary(data = {}) {
-  if (!summaryGrid) return;
-  const { mode = "Waiting", identity = "—", languages = "—", stats = "—", lines = "0 lines" } = data;
-  summaryGrid.innerHTML = `
-    <article><span>Mode</span><strong>${mode}</strong></article>
-    <article><span>Identity</span><strong>${identity}</strong></article>
-    <article><span>Languages</span><strong>${languages}</strong></article>
-    <article><span>Output</span><strong>${lines}<br/>${stats}</strong></article>
-  `;
-}
-
-function showError(message) {
-  errorBox.hidden = false;
-  errorBox.textContent = message;
-}
-
-function clearError() {
-  errorBox.hidden = true;
-  errorBox.textContent = "";
+function showMessage(box, message) {
+  box.textContent = message;
+  box.hidden = !message;
 }
 
 function enableActions(enabled) {
@@ -117,23 +114,27 @@ function setSubmitLoading(loading) {
   }
 }
 
+function setPressed(button, pressed) {
+  button.classList.toggle("active", pressed);
+  button.setAttribute("aria-pressed", String(pressed));
+}
+
 /* ===== SEGMENTED CONTROLS ===== */
 function setActiveSegment(target, value) {
   document.querySelectorAll(`[data-target="${target}"]`).forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.value === value);
+    setPressed(btn, btn.dataset.value === value);
   });
 }
 
 function setActiveTheme(value) {
   document.querySelectorAll(".color-dot").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.color === value.toUpperCase());
+    setPressed(btn, btn.dataset.color === value.toUpperCase());
   });
 }
 
 /* ===== OUTPUT VIEW SWITCHING ===== */
 function setOutputView(mode) {
-  currentViewMode = mode;
-  previewTabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === mode));
+  previewTabs.forEach((t) => setPressed(t, t.dataset.tab === mode));
 
   if (mode === "split") {
     outputPanes.classList.add("split-mode");
@@ -147,9 +148,7 @@ function setOutputView(mode) {
 }
 
 function setActivePreset(preset) {
-  presetButtons.forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.preset === preset);
-  });
+  presetButtons.forEach((btn) => setPressed(btn, btn.dataset.preset === preset));
 }
 
 /* ===== MODE / URL INFERENCE ===== */
@@ -168,30 +167,15 @@ function resolveEffectiveMode() {
   return modeInput.value === "auto" ? inferModeFromUrl(repoUrlInput.value) : modeInput.value;
 }
 
-function getDefaultSections(mode) {
-  if (mode === "profile") return PROFILE_SECTIONS;
-  if (mode === "project") return PROJECT_SECTIONS;
-  return [...new Set([...PROFILE_SECTIONS, ...PROJECT_SECTIONS])];
-}
-
 function normalizeHex(value) {
   const n = value.trim().replace(/^#/, "").toUpperCase();
   return /^[0-9A-F]{6}$/.test(n) ? n : null;
 }
 
 /* ===== SECTIONS ===== */
-function syncSectionVisibility(mode) {
-  const eff = mode === "auto" ? resolveEffectiveMode() : mode;
-  const defaults = new Set(getDefaultSections(eff));
-
-  sectionChips.forEach((chip) => {
-    const cb = chip.querySelector("input");
-    const allowed = chip.dataset.modes === "all" || chip.dataset.modes === eff;
-    chip.classList.toggle("is-disabled", !allowed);
-    cb.disabled = !allowed;
-    if (!allowed) { cb.checked = false; return; }
-    if (!cb.dataset.userTouched) cb.checked = defaults.has(cb.value);
-  });
+function syncSections() {
+  // Only a change of README type resets the chips, so typing a URL keeps manual choices.
+  if (resolveEffectiveMode() !== sectionsMode) applySectionPreset(activePreset);
 }
 
 function getSelectedSections() {
@@ -202,33 +186,18 @@ function getSelectedSections() {
 }
 
 function applySectionPreset(preset) {
-  const eff = resolveEffectiveMode();
-  const vals = new Set(SECTION_PRESETS[eff]?.[preset] || getDefaultSections(eff));
+  activePreset = preset;
+  sectionsMode = resolveEffectiveMode();
+  const selected = new Set(SECTION_PRESETS[sectionsMode][preset]);
 
   sectionChips.forEach((chip) => {
     const cb = chip.querySelector("input");
-    const allowed = chip.dataset.modes === "all" || chip.dataset.modes === eff;
-    cb.dataset.userTouched = "true";
+    const allowed = chip.dataset.modes === "all" || chip.dataset.modes === sectionsMode;
     cb.disabled = !allowed;
+    cb.checked = allowed && selected.has(cb.value);
     chip.classList.toggle("is-disabled", !allowed);
-    cb.checked = allowed && vals.has(cb.value);
   });
-
   setActivePreset(preset);
-  updateSelectionBoard();
-}
-
-function updateSelectionBoard() {
-  if (!selectionBoard) return;
-  const sections = getSelectedSections();
-  const preset = document.querySelector(".preset-button.active")?.dataset.preset || "showcase";
-  selectionBoard.innerHTML = [
-    `Mode: ${resolveEffectiveMode()}`, `Provider: ${providerInput.value}`,
-    `Preset: ${preset}`, `Density: ${outputLengthInput.value}`,
-    `Tone: ${toneInput.options[toneInput.selectedIndex].text}`,
-    `Header: ${headerTypeInput.value}`, `Accent: #${colorInput.value}`,
-    `Sections: ${sections.length}`,
-  ].map((l) => `<span>${l}</span>`).join("");
 }
 
 /* ===== PAYLOAD ===== */
@@ -241,83 +210,137 @@ function getPayload() {
 }
 
 /* ===== RENDER PREVIEW ===== */
+// Mirrors what GitHub strips, so the preview matches the published README.
+const SANITIZE_OPTIONS = {
+  FORBID_TAGS: ["style", "form", "button", "textarea", "select"],
+  FORBID_ATTR: ["style", "class", "id", "name"],
+};
+
+if (window.DOMPurify) {
+  window.DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+    if (node.tagName === "A" && node.hasAttribute("href")) {
+      node.setAttribute("target", "_blank");
+      node.setAttribute("rel", "noopener noreferrer");
+    }
+  });
+}
+
 function renderPreview(markdown) {
-  if (!markdown || !markdown.trim()) {
-    previewSurface.innerHTML = '<p style="color:var(--text-dim);">Generate a README to see the preview.</p>';
+  if (!markdown.trim()) {
+    previewSurface.textContent = "Generate a README to see the preview.";
     return;
   }
 
-  if (window.marked) {
-    const raw = window.marked.parse(markdown, { breaks: true, gfm: true });
-    previewSurface.innerHTML = window.DOMPurify ? window.DOMPurify.sanitize(raw) : raw;
-  } else {
-    previewSurface.innerHTML = `<pre>${markdown.replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}</pre>`;
+  // Generated Markdown contains text written by strangers. Never insert it unsanitized.
+  if (window.marked && window.DOMPurify) {
+    previewSurface.innerHTML = window.DOMPurify.sanitize(window.marked.parse(markdown, { gfm: true }), SANITIZE_OPTIONS);
+    return;
   }
+  const pre = document.createElement("pre");
+  pre.textContent = markdown;
+  previewSurface.replaceChildren(pre);
 }
 
 /* ===== PROVIDER HEALTH ===== */
+const PROVIDER_LABELS = { nvidia: "NVIDIA", groq: "Groq", gemini: "Gemini", openai: "OpenAI" };
+
+function selectSegment(target, value) {
+  document.getElementById(target).value = value;
+  setActiveSegment(target, value);
+}
+
+function healthChip(text, online) {
+  const chip = document.createElement("span");
+  chip.className = `health-chip ${online ? "online" : "offline"}`;
+  chip.textContent = text;
+  return chip;
+}
+
 async function loadProviderHealth() {
   try {
     const res = await fetch("/api/generate");
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error();
 
-    const providers = data.providers || {};
-    providerHealth.innerHTML = ["nvidia", "groq", "gemini", "openai"]
-      .map((n) => {
-        const on = Boolean(providers[n]);
-        return `<span class="health-chip ${on ? "online" : "offline"}">${n} ${on ? "ready" : "—"}</span>`;
-      }).join("");
+    const names = Object.keys(PROVIDER_LABELS);
+    const ready = names.filter((name) => data.providers?.[name]);
+    if (!ready.length) {
+      providerHealth.replaceChildren(
+        healthChip("No AI provider is configured here. READMEs are built from a template.", false),
+      );
+      return;
+    }
+    providerHealth.replaceChildren(
+      ...names.map((name) => healthChip(`${PROVIDER_LABELS[name]} ${ready.includes(name) ? "ready" : "not configured"}`, ready.includes(name))),
+    );
+    if (!providerChosen && !ready.includes(providerInput.value)) selectSegment("llm", ready[0]);
   } catch {
-    providerHealth.innerHTML = '<span class="health-chip offline">Providers unavailable</span>';
+    providerHealth.replaceChildren(healthChip("Could not check the providers", false));
   }
 }
 
 /* ===== GENERATE ===== */
-async function generateReadme(event) {
-  event.preventDefault();
-  clearError();
-  setStatus("loading", "Generating...");
-  setSubmitLoading(true);
-  enableActions(false);
-
+async function requestReadme(payload) {
+  let res;
   try {
-    const res = await fetch("/api/generate", {
+    res = await fetch("/api/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(getPayload()),
+      body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.error || "Generation failed.");
+  } catch {
+    throw new Error("Could not reach the server. Check your connection and try again.");
+  }
+  // The platform answers with a plain text page when the function times out.
+  const data = await res.json().catch(() => null);
+  if (!data) throw new Error(`The server did not finish the request (HTTP ${res.status}). Try again.`);
+  if (!res.ok || !data.ok) throw new Error(data.error || "Generation failed.");
+  return data;
+}
 
-    latestMarkdown = data.markdown;
-    output.value = latestMarkdown;
-    renderPreview(latestMarkdown);
-    updateLineCount();
+async function generateReadme(event) {
+  event.preventDefault();
+  showMessage(errorBox, "");
+  showMessage(noticeBox, "");
+  const payload = getPayload();
+  if (!payload.sections.length) {
+    showSettingsTab("sections");
+    showMessage(errorBox, "Select at least one section.");
+    return;
+  }
 
-    setSummary({
-      mode: data.mode === "project" ? "Project README" : "Profile README",
-      identity: data.repo ? `${data.displayName} / ${data.repo}` : `${data.displayName} (@${data.username})`,
-      languages: data.summary.languages.length ? data.summary.languages.join(", ") : "—",
-      stats: `repos ${data.summary.repos} | followers ${data.summary.followers} | stars ${data.summary.stars}`,
-      lines: `${data.lineCount} lines`,
-    });
-
+  setStatus("loading", "Generating...");
+  setSubmitLoading(true);
+  try {
+    const data = await requestReadme(payload);
+    output.value = data.markdown;
+    updateOutput();
+    showMessage(noticeBox, data.notice || "");
     setStatus("success", "Done");
-    enableActions(true);
-
-    // Auto-switch to split view after generation
     setOutputView("split");
   } catch (err) {
     setStatus("error", "Failed");
-    showError(err.message || "Something went wrong.");
+    showMessage(errorBox, err.message);
   } finally {
     setSubmitLoading(false);
   }
 }
 
+function updateOutput() {
+  latestMarkdown = output.value;
+  renderPreview(latestMarkdown);
+  updateLineCount();
+  enableActions(Boolean(latestMarkdown.trim()));
+}
+
 /* ===== EVENT LISTENERS ===== */
 form.addEventListener("submit", generateReadme);
+
+// The browser cannot point at an invalid field inside a hidden tab, so open that tab first.
+form.addEventListener("invalid", (e) => {
+  const pane = e.target.closest(".stab-pane");
+  if (pane) showSettingsTab(pane.dataset.stabPane);
+}, true);
 
 // Ctrl+Enter to generate
 document.addEventListener("keydown", (e) => {
@@ -331,13 +354,9 @@ document.addEventListener("keydown", (e) => {
 [...document.querySelectorAll(".seg[data-target]")].forEach((btn) => {
   btn.addEventListener("click", () => {
     const { target, value } = btn.dataset;
-    document.getElementById(target).value = value;
-    setActiveSegment(target, value);
-    if (target === "mode") {
-      syncSectionVisibility(value);
-      applySectionPreset(document.querySelector(".preset-button.active")?.dataset.preset || "showcase");
-    }
-    updateSelectionBoard();
+    selectSegment(target, value);
+    if (target === "llm") providerChosen = true;
+    syncSections();
   });
 });
 
@@ -346,32 +365,23 @@ document.addEventListener("keydown", (e) => {
   dot.addEventListener("click", () => {
     colorInput.value = dot.dataset.color;
     customColorInput.value = `#${dot.dataset.color}`;
+    customColorInput.setCustomValidity("");
     setActiveTheme(dot.dataset.color);
-    updateSelectionBoard();
   });
 });
 
 customColorInput.addEventListener("input", () => {
   const hex = normalizeHex(customColorInput.value);
+  customColorInput.setCustomValidity(hex ? "" : "Enter a hex color such as #A855F7.");
   if (!hex) return;
   colorInput.value = hex;
   setActiveTheme(hex);
-  updateSelectionBoard();
 });
 
-repoUrlInput.addEventListener("input", () => {
-  if (modeInput.value === "auto") {
-    syncSectionVisibility("auto");
-    applySectionPreset(document.querySelector(".preset-button.active")?.dataset.preset || "showcase");
-  }
-  updateSelectionBoard();
-});
+repoUrlInput.addEventListener("input", syncSections);
 
 sectionChips.forEach((chip) => {
-  chip.querySelector("input").addEventListener("change", function () {
-    this.dataset.userTouched = "true";
-    updateSelectionBoard();
-  });
+  chip.querySelector("input").addEventListener("change", () => setActivePreset(null));
 });
 
 presetButtons.forEach((btn) => {
@@ -382,19 +392,10 @@ presetButtons.forEach((btn) => {
 [...document.querySelectorAll(".sample-button")].forEach((btn) => {
   btn.addEventListener("click", () => {
     repoUrlInput.value = btn.dataset.sample;
-    if (btn.dataset.mode) {
-      modeInput.value = btn.dataset.mode;
-      setActiveSegment("mode", btn.dataset.mode);
-    }
-    syncSectionVisibility(modeInput.value);
-    applySectionPreset(document.querySelector(".preset-button.active")?.dataset.preset || "showcase");
-    updateSelectionBoard();
+    selectSegment("mode", "auto");
+    syncSections();
     repoUrlInput.focus();
   });
-});
-
-[toneInput, outputLengthInput, headerTypeInput].forEach((el) => {
-  el.addEventListener("change", updateSelectionBoard);
 });
 
 // Output tabs (markdown / preview / split)
@@ -403,21 +404,18 @@ previewTabs.forEach((tab) => {
 });
 
 // Live edit → re-render
-output.addEventListener("input", () => {
-  latestMarkdown = output.value;
-  renderPreview(latestMarkdown);
-  updateLineCount();
-});
+output.addEventListener("input", updateOutput);
 
 // Copy
+const copyLabel = document.getElementById("copy-label");
+let copyTimer;
 copyButton.addEventListener("click", async () => {
-  if (!latestMarkdown) return;
   try {
     await navigator.clipboard.writeText(latestMarkdown);
-    const orig = copyButton.innerHTML;
-    copyButton.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> Copied!';
+    copyLabel.textContent = "Copied!";
     setStatus("success", "Copied");
-    setTimeout(() => { copyButton.innerHTML = orig; }, 2000);
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { copyLabel.textContent = "Copy"; }, 2000);
   } catch {
     setStatus("error", "Copy failed");
   }
@@ -425,7 +423,6 @@ copyButton.addEventListener("click", async () => {
 
 // Download
 downloadButton.addEventListener("click", () => {
-  if (!latestMarkdown) return;
   const blob = new Blob([latestMarkdown], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -450,13 +447,11 @@ output.value = latestMarkdown;
 customColorInput.value = `#${colorInput.value}`;
 renderPreview(latestMarkdown);
 updateLineCount();
-setSummary();
 setStatus("idle", "Idle");
 setActiveTheme(colorInput.value);
 setActiveSegment("mode", modeInput.value);
 setActiveSegment("llm", providerInput.value);
 setOutputView("markdown");
-syncSectionVisibility(modeInput.value);
-applySectionPreset("showcase");
-updateSelectionBoard();
+showSettingsTab("source");
+syncSections();
 loadProviderHealth();
