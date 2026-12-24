@@ -1,17 +1,20 @@
-﻿"""README URL and badge builder for readme-ai-gen."""
+"""README URL and badge builder for readme-ai-gen."""
 
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
-from .config import LANGUAGE_ICON_MAP, SOCIAL_LOGO_MAP
+from .config import LANGUAGE_LOGO_MAP, SOCIAL_LOGO_MAP
 from .utils import (
     encode_badge_fragment,
     encode_capsule_text,
     encode_typing_font,
     encode_typing_line,
-    ensure_url_scheme,
+    main_languages,
+    markdown_link_target,
     normalize_hex_color,
+    safe_excerpt,
 )
 
 
@@ -24,8 +27,33 @@ class ReadmeBuilder:
         self.cfg = config
         self.hex = normalize_hex_color(config["color"])
         self.gradient = config["gradient"]
-        self.badge_style = config["badge_style"]
-        self.stats_theme = config["stats_theme"]
+        # Quoted because the CLI accepts any value and the result is embedded in Markdown links.
+        self.header_type = quote(str(config["header_type"]), safe="")
+        self.animation = quote(str(config["animation"]), safe="")
+        self.badge_style = quote(str(config["badge_style"]), safe="")
+        self.stats_theme = quote(str(config["stats_theme"]), safe="")
+
+    def build_all(self) -> dict[str, Any]:
+        """Build every URL and badge list consumed by the prompt and the template."""
+        return {
+            "capsule_header_url": self.build_capsule_header_url(),
+            "capsule_footer_url": self.build_footer_url(),
+            "typing_svg_url": self.build_typing_svg_url(),
+            "snake_url": self.build_snake_url(),
+            "stats_card_url": self.build_stats_card_url(),
+            "top_langs_url": self.build_top_langs_url(),
+            "streak_url": self.build_streak_url(),
+            "activity_graph_url": self.build_activity_graph_url(),
+            "summary_cards_urls": self.build_summary_cards_urls(),
+            "trophies_url": self.build_trophies_url(),
+            "quote_url": self.build_quotes_url(),
+            "skillicons_url": self.build_skillicons_url(self.cfg["icons"]),
+            "views_counter_url": self.build_views_counter_url(),
+            "language_badges": self.build_language_badges(),
+            "social_badges": self.build_social_badges(),
+            "profile_badges": self.build_profile_badges(),
+            "project_badges": self.build_project_badges() if self.ctx["mode"] == "project" else [],
+        }
 
     def build_capsule_header_url(self) -> str:
         """Build the capsule-render header URL."""
@@ -33,14 +61,14 @@ class ReadmeBuilder:
         desc = self.ctx["bio"] if self.ctx["mode"] == "profile" else self.ctx["project"]["description"]
         return (
             "https://capsule-render.vercel.app/api"
-            f"?type={self.cfg['header_type']}"
+            f"?type={self.header_type}"
             f"&color=gradient&customColorList={self.gradient}"
             f"&height={self.cfg['height']}&section=header"
             f"&text={encode_capsule_text(text)}"
             "&fontSize=60&fontColor=fff"
-            f"&animation={self.cfg['animation']}"
+            f"&animation={self.animation}"
             "&fontAlignY=35"
-            f"&desc={encode_capsule_text(desc or self.ctx['username'])}"
+            f"&desc={encode_capsule_text(safe_excerpt(desc, limit=100) or self.ctx['username'])}"
             "&descSize=18&descAlignY=55"
         )
 
@@ -59,7 +87,7 @@ class ReadmeBuilder:
 
     def build_badge(self, label: str, value: str, hex: str, logo: str = "") -> str:
         """Build a single shields.io badge URL."""
-        label_part = encode_badge_fragment(label, label=True)
+        label_part = encode_badge_fragment(label)
         value_part = encode_badge_fragment(value)
         url = (
             f"https://img.shields.io/badge/{label_part}-{value_part}-{normalize_hex_color(hex)}"
@@ -98,13 +126,13 @@ class ReadmeBuilder:
         if project.get("has_ci"):
             badges.append(("Build", "CI", self.hex, "githubactions"))
         if project.get("runtime_version"):
-            runtime_label = self._runtime_label(project)
-            badges.append((runtime_label, str(project["runtime_version"]), self.hex, runtime_label.lower()))
+            runtime_label, runtime_logo = self._runtime_badge(project)
+            badges.append((runtime_label, str(project["runtime_version"]), self.hex, runtime_logo))
         if project.get("last_commit_date"):
             badges.append(("Last Commit", str(project["last_commit_date"])[:10], self.hex, "git"))
         badges.append(("Stars", str(project.get("stars", 0)), self.hex, "github"))
         if project.get("type") == "CLI Tool":
-            badges.append(("Platform", "CLI", self.hex, "windowsterminal"))
+            badges.append(("Platform", "CLI", self.hex, ""))
         return [f"![{label}]({self.build_badge(label, value, color, logo)})" for label, value, color, logo in badges]
 
     def build_snake_url(self) -> str:
@@ -141,7 +169,7 @@ class ReadmeBuilder:
     def build_activity_graph_url(self) -> str:
         """Build the activity graph URL."""
         return (
-            "https://github-readme-activity-graph.vercel.app/graph"
+            "https://github-readme-activity-graph.ashutosh-dwivedi0710.workers.dev/graph"
             f"?username={self.ctx['username']}"
             f"&bg_color=0d1117&color={self.hex}&line={self.hex}"
             f"&point=FFFFFF&area=true&area_color={self.hex}"
@@ -158,9 +186,13 @@ class ReadmeBuilder:
         ]
 
     def build_trophies_url(self) -> str:
-        """Build the GitHub profile trophy URL."""
+        """Build the GitHub profile trophy URL.
+
+        The original github-profile-trophy.vercel.app deployment is disabled. This is one of the
+        volunteer endpoints listed in the ryo-ma/github-profile-trophy README.
+        """
         return (
-            "https://github-profile-trophy.vercel.app/"
+            "https://github-profile-trophy-unserori.vercel.app/"
             f"?username={self.ctx['username']}&theme=radical"
             "&no-frame=true&no-bg=true&column=7&margin-w=15&margin-h=15"
         )
@@ -171,7 +203,7 @@ class ReadmeBuilder:
 
     def build_skillicons_url(self, icons: list[str]) -> str:
         """Build the Skill Icons URL."""
-        return f"https://skillicons.dev/icons?i={','.join(icons)}&theme=dark"
+        return f"https://skillicons.dev/icons?i={','.join(quote(icon, safe='') for icon in icons)}&theme=dark"
 
     def build_views_counter_url(self) -> str:
         """Build the profile views counter URL."""
@@ -190,12 +222,15 @@ class ReadmeBuilder:
         )
 
     def build_language_badges(self) -> list[str]:
-        """Build Markdown badge images for language proficiency rows."""
+        """Build Markdown badge images for the main languages.
+
+        A profile shows how widely a language is used, a project shows its share of the code.
+        """
         badges: list[str] = []
-        languages = self.ctx.get("languages", {})
-        for language, data in sorted(languages.items(), key=lambda item: item[1]["percent"], reverse=True):
-            logo = LANGUAGE_ICON_MAP.get(language, "")
-            badge = self.build_badge(language, data["proficiency"], data["hex"], logo)
+        for language, data in main_languages(self.ctx).items():
+            logo = LANGUAGE_LOGO_MAP.get(language, "")
+            value = f"{data['percent']}%" if self.ctx["mode"] == "project" else data["proficiency"]
+            badge = self.build_badge(language, value, data["hex"], logo)
             badges.append(f"![{language}]({badge})")
         return badges
 
@@ -206,9 +241,8 @@ class ReadmeBuilder:
             logo, color = SOCIAL_LOGO_MAP.get(platform, ("github", self.hex))
             if color == "hex from config":
                 color = self.hex
-            target = value if platform == "email" else ensure_url_scheme(value)
             url = self.build_badge(platform.title(), platform.title(), color, logo)
-            badges.append(f"[![{platform}]({url})]({target})")
+            badges.append(f"[![{platform}]({url})]({markdown_link_target(value)})")
         return badges
 
     def _typing_lines(self) -> list[str]:
@@ -221,21 +255,14 @@ class ReadmeBuilder:
             return [role, identity, cta]
 
         project = self.ctx["project"]
-        return [
-            project.get("description") or project["name"],
-            project.get("install_command") or "Install locally",
-            "⭐ Star this repo",
-        ]
+        lines = [project.get("description") or project["name"], project.get("install_command"), "⭐ Star this repo"]
+        return [line for line in lines if line]
 
-    def _runtime_label(self, project: dict[str, Any]) -> str:
-        """Infer a runtime badge label from project metadata."""
-        package_manager = project.get("package_manager")
-        if package_manager == "pip":
-            return "Python"
-        if package_manager == "npm":
-            return "Node"
-        if package_manager == "cargo":
-            return "Rust"
-        if package_manager == "go":
-            return "Go"
-        return "Runtime"
+    def _runtime_badge(self, project: dict[str, Any]) -> tuple[str, str]:
+        """Return the runtime badge label and its logo for the project's package manager."""
+        manager = project.get("package_manager")
+        if manager in {"pip", "uv", "poetry"}:
+            return "Python", "python"
+        if manager in {"npm", "pnpm", "yarn", "bun"}:
+            return "Node", "nodedotjs"
+        return {"cargo": ("Rust", "rust"), "go": ("Go", "go")}.get(manager or "", ("Runtime", ""))

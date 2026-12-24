@@ -1,11 +1,15 @@
-﻿"""Unit tests for GitHub data fetching orchestration."""
+"""Unit tests for GitHub data fetching orchestration."""
 
 from __future__ import annotations
 
 import unittest
 from unittest.mock import AsyncMock
 
+import httpx
+
 from readme_ai_gen.fetcher import GitHubFetcher
+from readme_ai_gen.utils import GitHubAPIError
+from tests.support import FakeGitHub, fake_http
 
 
 class FetcherTestCase(unittest.IsolatedAsyncioTestCase):
@@ -104,6 +108,82 @@ class FetcherTestCase(unittest.IsolatedAsyncioTestCase):
         payload = await fetcher.fetch_contribution_data()
         self.assertEqual(payload["totalCommitContributions"], 0)
         await fetcher.close()
+
+
+class FetcherRequestTestCase(unittest.IsolatedAsyncioTestCase):
+    """Validate the requests sent to GitHub and how its answers are handled."""
+
+    async def fetch(self, github: FakeGitHub, url: str = "https://github.com/octo/tool", **options: object) -> dict:
+        """Fetch a context from the fake GitHub."""
+        with fake_http(github):
+            return await GitHubFetcher(url, **options).fetch_all()
+
+    async def test_project_context_comes_from_the_repository(self) -> None:
+        github = FakeGitHub(
+            description="A tool",
+            files={
+                "pyproject.toml": '[project]\nname = "tool"\nversion = "2.0"\ndependencies = ["click>=8"]\n[project.scripts]\ntool = "a:b"',
+                "Readme.md": "# Hi",
+                ".github/workflows/ci.yml": "",
+                "a/b/c/d/deep.py": "",
+            },
+        )
+        context = await self.fetch(github)
+        project = context["project"]
+        self.assertEqual((project["type"], project["run_command"], project["version"]), ("CLI Tool", "tool", "2.0"))
+        self.assertEqual(project["stack"], ["Python", "click"])
+        self.assertTrue(project["has_ci"])
+        self.assertEqual(list(context["languages"]), ["Python", "CSS", "Makefile"])
+        self.assertNotIn("deep.py", project["tree"])
+        self.assertIn("/octo/tool/main/Readme.md", [request.url.path for request in github.requests])
+
+    async def test_workspace_versions_and_null_fields_are_ignored(self) -> None:
+        github = FakeGitHub(files={"package.json": '{"dependencies": null, "engines": "x"}', "Cargo.toml": "[package]\nversion.workspace = true"})
+        self.assertIsNone((await self.fetch(github))["project"]["version"])
+
+    async def test_empty_repository(self) -> None:
+        github = FakeGitHub()
+        github.overrides["/repos/octo/tool/commits"] = httpx.Response(409)
+        github.overrides["/repos/octo/tool/git/trees/HEAD"] = httpx.Response(409)
+        self.assertEqual((await self.fetch(github))["project"]["tree"], "")
+
+    async def test_renamed_repository_is_followed(self) -> None:
+        github = FakeGitHub(description="Moved")
+        moved = httpx.Response(301, headers={"Location": "https://api.github.com/repositories/1"}, json={"message": "Moved Permanently"})
+        github.overrides["/repos/octo/tool"] = moved
+        github.overrides["/repositories/1"] = httpx.Response(200, json=github.metadata)
+        self.assertEqual((await self.fetch(github))["project"]["description"], "Moved")
+
+    async def test_private_repository_needs_permission(self) -> None:
+        self.assertEqual((await self.fetch(FakeGitHub(private=True), token="t"))["project"]["name"], "tool")
+        with self.assertRaises(GitHubAPIError) as caught:
+            await self.fetch(FakeGitHub(private=True), token="t", allow_private=False)
+        self.assertEqual(caught.exception.status_code, 404)
+
+    async def test_token_is_not_sent_for_raw_files_when_private_access_is_off(self) -> None:
+        for allow_private in (True, False):
+            github = FakeGitHub()
+            await self.fetch(github, "https://github.com/octo", token="t", allow_private=allow_private)
+            raw = [request for request in github.requests if request.url.host == "raw.githubusercontent.com"]
+            self.assertTrue(raw)
+            self.assertEqual(all("Authorization" in request.headers for request in raw), allow_private)
+
+    async def test_repositories_are_paginated_and_forks_ignored(self) -> None:
+        pages = {
+            "1": [{"name": f"fork{index}", "fork": True, "stargazers_count": 1, "owner": {"login": "octo"}} for index in range(100)],
+            "2": [{"name": "own", "stargazers_count": 5, "owner": {"login": "octo"}}],
+        }
+        github = FakeGitHub()
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/users/octo/repos":
+                return httpx.Response(200, json=pages[request.url.params["page"]])
+            return github(request)
+
+        with fake_http(upstream):
+            context = await GitHubFetcher("https://github.com/octo").fetch_all()
+        self.assertEqual(context["total_stars"], 105)
+        self.assertEqual([repo["name"] for repo in context["top_repos"]], ["own"])
 
 
 if __name__ == "__main__":

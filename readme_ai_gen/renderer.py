@@ -1,9 +1,10 @@
-﻿"""Orchestration layer for preparing and generating README output."""
+"""Orchestration layer for preparing and generating README output."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from .builder import ReadmeBuilder
 from .fetcher import GitHubFetcher
@@ -33,9 +34,10 @@ class ReadmeRenderer:
         config: dict[str, Any],
         github_token: str | None = None,
         status_callback: Callable[[str], None] | None = None,
+        allow_private: bool = True,
     ) -> PreparedReadme:
         """Fetch GitHub data and pre-build all third-party asset URLs."""
-        fetcher = GitHubFetcher(url, token=github_token)
+        fetcher = GitHubFetcher(url, token=github_token, allow_private=allow_private)
         fetcher.status_callback = status_callback
         context = await fetcher.fetch_all()
 
@@ -43,26 +45,7 @@ class ReadmeRenderer:
         if not normalized_config.get("icons"):
             normalized_config["icons"] = detect_icons_from_context(context)
 
-        builder = ReadmeBuilder(context, normalized_config)
-        built_urls = {
-            "capsule_header_url": builder.build_capsule_header_url(),
-            "capsule_footer_url": builder.build_footer_url(),
-            "typing_svg_url": builder.build_typing_svg_url(),
-            "snake_url": builder.build_snake_url(),
-            "stats_card_url": builder.build_stats_card_url(),
-            "top_langs_url": builder.build_top_langs_url(),
-            "streak_url": builder.build_streak_url(),
-            "activity_graph_url": builder.build_activity_graph_url(),
-            "summary_cards_urls": builder.build_summary_cards_urls(),
-            "trophies_url": builder.build_trophies_url(),
-            "quote_url": builder.build_quotes_url(),
-            "skillicons_url": builder.build_skillicons_url(normalized_config["icons"]),
-            "views_counter_url": builder.build_views_counter_url(),
-            "language_badges": builder.build_language_badges(),
-            "social_badges": builder.build_social_badges(),
-            "profile_badges": builder.build_profile_badges(),
-            "project_badges": builder.build_project_badges() if context["mode"] == "project" else [],
-        }
+        built_urls = ReadmeBuilder(context, normalized_config).build_all()
         return PreparedReadme(context=context, config=normalized_config, built_urls=built_urls)
 
     async def generate(
