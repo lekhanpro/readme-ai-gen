@@ -44,7 +44,7 @@ Repository = "https://github.com/lekhanpro/readme-ai-gen"
 Issues = "https://github.com/lekhanpro/readme-ai-gen/issues"
 
 [tool.hatch.build.targets.sdist]
-include = ["/readme_ai_gen", "/tests", "/README.md", "/LICENSE"]
+include = ["/readme_ai_gen", "/api", "/tests", "/README.md", "/LICENSE"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["readme_ai_gen"]
