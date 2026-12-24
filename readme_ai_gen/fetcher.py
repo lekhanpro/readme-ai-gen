@@ -141,10 +141,15 @@ class GitHubFetcher:
         if self.status_callback:
             self.status_callback(message)
 
-    async def _send(self, request: httpx.Request, missing_ok: tuple[int, ...] = ()) -> httpx.Response | None:
-        """Send a request and turn failures into GitHubAPIError. Return None for missing_ok statuses."""
+    async def _send(self, request: httpx.Request, missing_ok: tuple[int, ...] = (), *, limit: int | None = None) -> httpx.Response | None:
+        """Send a request and turn failures into GitHubAPIError. Return None for missing_ok statuses.
+
+        With a limit, at most that many bytes of the body are kept and the rest is not downloaded.
+        """
         try:
-            response = await self.client.send(request)
+            response = await self.client.send(request, stream=limit is not None)
+            if limit is not None:
+                response = await self._read_limited(response, limit)
         except httpx.RequestError as exc:
             raise GitHubAPIError("Could not reach GitHub API. Check your internet connection.") from exc
 
@@ -164,6 +169,20 @@ class GitHubFetcher:
             raise GitHubAPIError(f"GitHub returned HTTP {status} for {self.url}", status_code=status)
         return response
 
+    @staticmethod
+    async def _read_limited(response: httpx.Response, limit: int) -> httpx.Response:
+        """Read the start of a streamed response and close the connection."""
+        body = bytearray()
+        try:
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) >= limit:
+                    break
+        finally:
+            await response.aclose()
+        headers = {name: value for name, value in response.headers.items() if name not in {"content-encoding", "content-length"}}
+        return httpx.Response(response.status_code, headers=headers, content=bytes(body[:limit]), request=response.request)
+
     def _not_found(self) -> GitHubAPIError:
         """Build the error for a repository or user that does not exist or is not visible."""
         return GitHubAPIError(f"Repository/user not found at {self.url}", status_code=404)
@@ -174,11 +193,11 @@ class GitHubFetcher:
         return self._decode_json(response) if response else None
 
     async def _request_raw_text(self, url: str) -> str | None:
-        """Fetch a file from raw.githubusercontent.com, or None when it does not exist."""
+        """Fetch the start of a file from raw.githubusercontent.com, or None when it does not exist."""
         request = self.client.build_request("GET", url)
         if not self.allow_private:
             request.headers.pop("Authorization", None)
-        response = await self._send(request, (404,))
+        response = await self._send(request, (404,), limit=MAX_FILE_BYTES)
         return response.text if response else None
 
     async def _graphql(self, query: str) -> dict[str, Any]:

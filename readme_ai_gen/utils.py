@@ -440,6 +440,8 @@ def detect_project_type(project_data: Mapping[str, Any]) -> str:
         return "Data Science"
     if "index.html" in files:
         return "Web App"
+    if files & {"src/main.rs", "main.go", "main.py", "app.py"}:
+        return "Application"
     return "Library/SDK"
 
 

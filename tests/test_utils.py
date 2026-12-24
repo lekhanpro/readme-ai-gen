@@ -103,6 +103,7 @@ class InferenceTestCase(unittest.TestCase):
 
     def test_project_type(self) -> None:
         self.assertEqual(detect_project_type({"files": ["src/scenarios.py"]}), "Library/SDK")
+        self.assertEqual(detect_project_type({"files": ["src/main.rs"]}), "Application")
         self.assertEqual(detect_project_type({"files": ["ios", "ios/App"]}), "Mobile App")
         self.assertEqual(detect_project_type({"pyproject": {"project": {"dependencies": ["fastapi>=0.1"]}}}), "API Server")
         self.assertEqual(detect_project_type({"package_json": {"dependencies": None, "bin": {"x": "x.js"}}}), "CLI Tool")

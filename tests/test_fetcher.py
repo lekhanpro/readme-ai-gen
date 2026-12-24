@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from readme_ai_gen.fetcher import GitHubFetcher
+from readme_ai_gen.fetcher import MAX_FILE_BYTES, GitHubFetcher
 from readme_ai_gen.utils import GitHubAPIError
 from tests.support import FakeGitHub, fake_http
 
@@ -167,6 +167,21 @@ class FetcherRequestTestCase(unittest.IsolatedAsyncioTestCase):
             raw = [request for request in github.requests if request.url.host == "raw.githubusercontent.com"]
             self.assertTrue(raw)
             self.assertEqual(all("Authorization" in request.headers for request in raw), allow_private)
+
+    async def test_download_of_a_huge_readme_stops_at_the_limit(self) -> None:
+        sent = 0
+
+        async def body():
+            nonlocal sent
+            for _ in range(100):
+                sent += 64 * 1024
+                yield b"x" * (64 * 1024)
+
+        github = FakeGitHub()
+        github.overrides["/octo/octo/main/README.md"] = httpx.Response(200, content=body())
+        context = await self.fetch(github, "https://github.com/octo")
+        self.assertEqual(len(context["existing_readme"]), MAX_FILE_BYTES)
+        self.assertLessEqual(sent, MAX_FILE_BYTES + 64 * 1024)
 
     async def test_repositories_are_paginated_and_forks_ignored(self) -> None:
         pages = {
