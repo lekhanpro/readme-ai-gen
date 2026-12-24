@@ -1,11 +1,10 @@
-﻿"""Unit tests for URL construction helpers."""
+"""Unit tests for URL construction helpers."""
 
 from __future__ import annotations
 
 import unittest
 
 from readme_ai_gen.builder import ReadmeBuilder
-
 
 PROFILE_CONTEXT = {
     "mode": "profile",

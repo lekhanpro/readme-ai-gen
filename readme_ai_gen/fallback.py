@@ -1,11 +1,13 @@
-﻿"""Deterministic README rendering used when no LLM provider is configured."""
+"""Deterministic README rendering used when no LLM provider is configured."""
 
 from __future__ import annotations
 
+import json
+from html import escape
 from typing import Any
 
-from .utils import ensure_url_scheme, safe_excerpt, slugify_identifier
-
+from .config import SNAKE_SETUP_COMMENT
+from .utils import markdown_link_target, slugify_identifier
 
 SECTION_HEADINGS = {
     "about": "# About",
@@ -44,27 +46,44 @@ def render_fallback_readme(context: dict[str, Any], config: dict[str, Any], buil
         output.append("---")
         output.append(rendered)
 
-    footer = _render_footer(context, built_urls)
-    if footer:
-        output.append("---")
-        output.append(footer)
+    output.append("---")
+    output.append(_render_footer(context, built_urls))
 
     return "\n\n".join(part.strip() for part in output if part).strip() + "\n"
 
 
+def _centered(*lines: str) -> str:
+    """Center Markdown content. GitHub only parses Markdown inside HTML after a blank line."""
+    return "\n".join(['<div align="center">', "", *lines, "", "</div>"])
+
+
+def _card_grid(cards: list[str]) -> list[str]:
+    """Lay out HTML cards in a two-column table."""
+    style = "border:1px solid #30363d;border-radius:6px;padding:10px;background:#161b22"
+    cells = [f'<td style="{style}" valign="top" width="50%">{card}</td>' for card in cards]
+    rows = ["".join(cells[index : index + 2]) for index in range(0, len(cells), 2)]
+    return ["<table>", *(f"  <tr>{row}</tr>" for row in rows), "</table>"]
+
+
+def _js_object(name: str, fields: dict[str, Any]) -> str:
+    """Render a JavaScript object literal, leaving out fields without a value."""
+    lines = [f"  {key}: {json.dumps(value, ensure_ascii=False)}," for key, value in fields.items() if value]
+    return "\n".join(["```js", f"const {name} = {{", *lines, "};", "```"])
+
+
 def _render_hero(context: dict[str, Any], config: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render the centered header, typing banner, and badges cluster."""
-    parts = ["<div align=\"center\">"]
+    blocks: list[str] = []
     if "header" in config["sections"]:
-        parts.append(f"![Header]({built_urls['capsule_header_url']})")
+        blocks.append(f"![Header]({built_urls['capsule_header_url']})")
     if "typing" in config["sections"]:
-        target = ensure_url_scheme(context.get("blog_url") or f"github.com/{context['username']}")
-        parts.append(f"[![Typing SVG]({built_urls['typing_svg_url']})]({target})")
+        target = markdown_link_target(context.get("blog_url") or f"github.com/{context['username']}")
+        blocks.append(f"[![Typing SVG]({built_urls['typing_svg_url']})]({target})")
     if "badges" in config["sections"]:
-        badges = built_urls["project_badges"] if context["mode"] == "project" else built_urls["profile_badges"] + built_urls["social_badges"]
-        parts.extend(badges)
-    parts.append("</div>")
-    return "\n\n".join(parts)
+        is_project = context["mode"] == "project"
+        badges = built_urls["project_badges"] if is_project else built_urls["profile_badges"] + built_urls["social_badges"]
+        blocks.append("\n".join(badges))
+    return _centered("\n\n".join(blocks))
 
 
 def _render_section(section: str, context: dict[str, Any], config: dict[str, Any], built_urls: dict[str, Any]) -> str:
@@ -94,150 +113,102 @@ def _render_section(section: str, context: dict[str, Any], config: dict[str, Any
 
 def _render_snake(_: dict[str, Any], __: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render the snake section."""
-    return "\n".join(
-        [
-            SECTION_HEADINGS["snake"],
-            "<div align=\"center\">",
-            f"![snake]({built_urls['snake_url']})",
-            "</div>",
-            "<!--",
-            "SNAKE SETUP — Add this GitHub Action to your profile repo:",
-            "File: .github/workflows/snake.yml",
-            "name: Generate Snake Animation",
-            "on:",
-            "  schedule: [{cron: \"0 0 * * *\"}]",
-            "  workflow_dispatch:",
-            "permissions:",
-            "  contents: write",
-            "jobs:",
-            "  generate:",
-            "    runs-on: ubuntu-latest",
-            "    steps:",
-            "      - uses: Platane/snk@v3",
-            "        with:",
-            "          github_user_name: ${{ github.repository_owner }}",
-            "          outputs: |",
-            "            dist/github-snake-dark.svg?palette=github-dark",
-            "Then commit changes to the output branch.",
-            "-->",
-        ]
-    )
+    return "\n\n".join([SECTION_HEADINGS["snake"], _centered(f"![snake]({built_urls['snake_url']})"), SNAKE_SETUP_COMMENT])
 
 
 def _render_about(context: dict[str, Any], _: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render the about table for profile or project mode."""
     if context["mode"] == "project":
         project = context["project"]
-        code = "\n".join(
-            [
-                "```js",
-                "const project = {",
-                f"  name: \"{project['name']}\",",
-                f"  type: \"{project['type']}\",",
-                f"  stack: {project.get('stack') or []},",
-                f"  install: \"{project.get('install_command')}\",",
-                f"  license: \"{project.get('license')}\",",
-                f"  author: \"{context['username']}\"",
-                "};",
-                "```",
-            ]
+        code = _js_object(
+            "project",
+            {
+                "name": project["name"],
+                "type": project.get("type"),
+                "stack": project.get("stack"),
+                "install": project.get("install_command"),
+                "license": project.get("license"),
+                "author": context["username"],
+            },
         )
     else:
         bio = context.get("bio_parsed", {})
-        identifier = slugify_identifier(context["username"])
-        code = "\n".join(
-            [
-                "```js",
-                f"const {identifier} = {{",
-                f"  location: \"{context.get('location') or 'Unknown'}\",",
-                f"  education: {bio.get('education')},",
-                f"  roles: {bio.get('roles') or []},",
-                f"  currentlyLearning: {(context.get('all_topics') or [])[:4]},",
-                f"  askMeAbout: {bio.get('ask_me_about') or []},",
-                f"  funFact: \"{bio.get('fun_fact') or 'Building in public.'}\",",
-                f"  yearsOnGitHub: {context.get('years_on_github', 0)}",
-                "};",
-                "```",
-            ]
+        code = _js_object(
+            slugify_identifier(context["username"]),
+            {
+                "location": context.get("location"),
+                "education": (bio.get("education") or {}).get("summary"),
+                "roles": bio.get("roles"),
+                "topics": (context.get("all_topics") or [])[:4],
+                "askMeAbout": bio.get("ask_me_about"),
+                "funFact": bio.get("fun_fact"),
+                "yearsOnGitHub": context.get("years_on_github"),
+            },
         )
+    # The tags after a blank line stay unindented, otherwise GitHub shows them as a code block.
     return "\n".join(
         [
             SECTION_HEADINGS["about"],
+            "",
             "<table>",
-            "  <tr>",
-            "    <td style=\"border:none\" valign=\"top\" width=\"58%\">",
+            "<tr>",
+            "<td style=\"border:none\" valign=\"top\" width=\"58%\">",
+            "",
             code,
-            "    </td>",
-            "    <td style=\"border:none\" valign=\"top\" width=\"42%\">",
-            f"      <img src=\"{built_urls['stats_card_url']}\" alt=\"Stats card\" />",
-            "    </td>",
-            "  </tr>",
+            "",
+            "</td>",
+            "<td style=\"border:none\" valign=\"top\" width=\"42%\">",
+            f"<img src=\"{escape(built_urls['stats_card_url'])}\" alt=\"Stats card\" />",
+            "</td>",
+            "</tr>",
             "</table>",
         ]
     )
 
 
 def _render_ventures(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
-    """Render ventures cards for profile mode."""
-    ventures = [*context.get("bio_parsed", {}).get("ventures", []), *[org["login"] for org in context.get("orgs", [])]]
-    ventures = ventures[:4]
-    while len(ventures) < 4:
-        ventures.append("Something coming soon")
-    cells = []
-    for venture in ventures[:4]:
-        cells.append(
-            f"<td style=\"border:none;background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px;\"><strong>{venture}</strong><br/>Focused builder lane or open-source initiative.</td>"
-        )
-    return "\n".join(
-        [
-            SECTION_HEADINGS["ventures"],
-            "<table>",
-            f"  <tr>{cells[0]}{cells[1]}</tr>",
-            f"  <tr>{cells[2]}{cells[3]}</tr>",
-            "</table>",
-        ]
-    )
+    """Render the organizations found in the bio and on the profile."""
+    descriptions = {name: "" for name in context.get("bio_parsed", {}).get("ventures", [])}
+    descriptions.update({org["login"]: org.get("description") or "" for org in context.get("orgs", [])})
+    cards = [
+        f'<a href="https://github.com/{escape(name)}"><strong>{escape(name)}</strong></a>'
+        + (f"<br/>{escape(description)}" if description else "")
+        for name, description in list(descriptions.items())[:4]
+    ]
+    if not cards:
+        return ""
+    return "\n".join([SECTION_HEADINGS["ventures"], "", *_card_grid(cards)])
 
 
 def _render_opensource(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
     """Render pinned and top repositories for profile mode."""
-    repos = (context.get("pinned_repos") or []) + (context.get("top_repos") or [])
-    seen: set[str] = set()
-    selected = []
-    for repo in repos:
-        name = repo.get("name")
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        selected.append(repo)
-        if len(selected) == 4:
-            break
-    if not selected:
-        return ""
-    rows = []
-    for repo in selected:
-        owner_label = "Owner" if repo.get("owner", context["username"]) == context["username"] else "Contributor"
-        rows.append(
-            f"<td style=\"border:none;background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px;\"><strong>{repo.get('name')}</strong><br/>{repo.get('description') or 'No description yet.'}<br/>{repo.get('language') or 'Unknown'} · ⭐{repo.get('stars', 0)} · 🍴{repo.get('forks', 0)} · {owner_label}</td>"
-        )
-    while len(rows) < 4:
-        rows.append("<td style=\"border:none;background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px;\"><strong>More contributions</strong><br/>Additional open-source work lands here.</td>")
-    return "\n".join(
-        [
-            SECTION_HEADINGS["opensource"],
-            "<table>",
-            f"  <tr>{rows[0]}{rows[1]}</tr>",
-            f"  <tr>{rows[2]}{rows[3]}</tr>",
-            "</table>",
+    selected: dict[str, dict[str, Any]] = {}
+    for repo in [*(context.get("pinned_repos") or []), *(context.get("top_repos") or [])]:
+        if repo.get("name"):
+            selected.setdefault(repo["name"], repo)
+    cards = []
+    for name, repo in list(selected.items())[:4]:
+        is_owner = str(repo.get("owner") or context["username"]).lower() == context["username"].lower()
+        facts = [
+            repo.get("language"),
+            f"⭐ {repo.get('stars', 0)}",
+            f"🍴 {repo.get('forks', 0)}",
+            "Owner" if is_owner else "Contributor",
         ]
-    )
+        lines = [f"<strong>{escape(name)}</strong>", escape(repo.get("description") or "")]
+        lines.append(" · ".join(escape(fact) for fact in facts if fact))
+        cards.append("<br/>".join(line for line in lines if line))
+    if not cards:
+        return ""
+    return "\n".join([SECTION_HEADINGS["opensource"], "", *_card_grid(cards)])
 
 
 def _render_tech(context: dict[str, Any], _: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render languages and tools rows."""
-    language_badges = built_urls.get("language_badges") or ["No language data detected."]
-    lines = [SECTION_HEADINGS["tech"], "**Languages**", "<div align=\"center\">", *language_badges, "</div>"]
-    lines.extend(["", "**Tools**", "<div align=\"center\">", f"![Skill Icons]({built_urls['skillicons_url']})", "</div>"])
+    lines = [SECTION_HEADINGS["tech"], ""]
+    if built_urls.get("language_badges"):
+        lines.extend(["**Languages**", "", _centered(*built_urls["language_badges"]), ""])
+    lines.extend(["**Tools**", "", _centered(f"![Skill Icons]({built_urls['skillicons_url']})")])
     return "\n".join(lines)
 
 
@@ -246,6 +217,7 @@ def _render_stats(_: dict[str, Any], __: dict[str, Any], built_urls: dict[str, A
     return "\n".join(
         [
             SECTION_HEADINGS["stats"],
+            "",
             "<table>",
             "  <tr>",
             f"    <td style=\"border:none\" align=\"center\"><img src=\"{built_urls['stats_card_url']}\" alt=\"Stats\" /></td>",
@@ -263,7 +235,9 @@ def _render_contrib_graph(_: dict[str, Any], __: dict[str, Any], built_urls: dic
     return "\n".join(
         [
             SECTION_HEADINGS["contrib_graph"],
+            "",
             f"![Contribution Graph]({built_urls['activity_graph_url']})",
+            "",
             "<table>",
             "  <tr>",
             f"    <td style=\"border:none\"><img src=\"{cards[0]}\" alt=\"Profile details\" /></td>",
@@ -277,12 +251,12 @@ def _render_contrib_graph(_: dict[str, Any], __: dict[str, Any], built_urls: dic
 
 def _render_trophies(_: dict[str, Any], __: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render the trophy section."""
-    return "\n".join([SECTION_HEADINGS["trophies"], "<div align=\"center\">", f"![Trophies]({built_urls['trophies_url']})", "</div>"])
+    return "\n".join([SECTION_HEADINGS["trophies"], "", _centered(f"![Trophies]({built_urls['trophies_url']})")])
 
 
 def _render_quote(_: dict[str, Any], __: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render the quote section."""
-    return "\n".join([SECTION_HEADINGS["quote"], "<div align=\"center\">", f"![Quote]({built_urls['quote_url']})", "</div>"])
+    return "\n".join([SECTION_HEADINGS["quote"], "", _centered(f"![Quote]({built_urls['quote_url']})")])
 
 
 def _render_social(context: dict[str, Any], _: dict[str, Any], built_urls: dict[str, Any]) -> str:
@@ -290,54 +264,49 @@ def _render_social(context: dict[str, Any], _: dict[str, Any], built_urls: dict[
     badges = built_urls.get("social_badges")
     if not badges:
         return ""
-    return "\n".join([SECTION_HEADINGS["social"], "<div align=\"center\">", *badges, "</div>"])
+    return "\n".join([SECTION_HEADINGS["social"], "", _centered(*badges)])
 
 
 def _render_features(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
-    """Render deterministic project feature rows."""
+    """Render facts detected in the repository. Nothing here is guessed."""
     project = context["project"]
     features = [
-        ("⚡", project["type"], project.get("description") or "Structured output generation from repository metadata."),
-        ("🧠", "Context-first generation", "Fetches GitHub data before building README content."),
-        ("🎛️", "Configurable visuals", "Controls theme, header style, sections, icons, and badge styling."),
-        ("🌐", "Web + CLI surface", "Works as a terminal tool and as a Vercel-friendly website."),
+        ("⚡", project.get("type"), project.get("description")),
+        ("🧱", "Stack", ", ".join((project.get("stack") or [])[:6])),
+        ("🏷️", "Topics", ", ".join((project.get("topics") or [])[:8])),
+        ("🐳", "Docker", "Container configuration included." if project.get("has_docker") else ""),
+        ("✅", "Continuous integration", "GitHub Actions workflows included." if project.get("has_ci") else ""),
+        ("📦", "Latest version", project.get("version")),
     ]
-    rows = [f"  <tr><td>{emoji}</td><td><strong>{name}</strong></td><td>{desc}</td></tr>" for emoji, name, desc in features]
-    return "\n".join([SECTION_HEADINGS["features"], "<table>", *rows, "</table>"])
+    rows = [
+        f"  <tr><td>{emoji}</td><td><strong>{escape(name or '')}</strong></td><td>{escape(detail)}</td></tr>"
+        for emoji, name, detail in features
+        if detail
+    ]
+    if not rows:
+        return ""
+    return "\n".join([SECTION_HEADINGS["features"], "", "<table>", *rows, "</table>"])
 
 
 def _render_install(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
     """Render installation steps for project mode."""
     project = context["project"]
-    clone_url = f"https://github.com/{context['username']}/{context['repo']}"
-    blocks = [
-        "```bash",
-        f"git clone {clone_url}",
-        f"cd {context['repo']}",
-        project.get("install_command") or "# Add install command",
-        "```",
-    ]
+    steps = [f"git clone https://github.com/{context['username']}/{context['repo']}.git", f"cd {context['repo']}"]
+    if project.get("install_command"):
+        steps.append(project["install_command"])
+    blocks = ["```bash", *steps, "```"]
     if project.get("env_vars"):
-        blocks.extend(["", "```bash", "cp .env.example .env", "```"])
-    blocks.extend(["", "```bash", project.get("run_command") or "# Add run command", "```"])
-    return "\n".join([SECTION_HEADINGS["install"], *blocks])
+        blocks.extend(["", "Copy the example environment file and fill in your values:", ""])
+        blocks.extend(["```bash", "cp .env.example .env", "```"])
+    return "\n".join([SECTION_HEADINGS["install"], "", *blocks])
 
 
 def _render_usage(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
-    """Render mode-specific usage examples for project mode."""
-    project = context["project"]
-    repo_url = f"https://github.com/{context['username']}/{context['repo']}"
-    if project.get("type") == "CLI Tool":
-        snippet = [
-            "```bash",
-            f"readme-gen {repo_url}",
-            f"readme-gen {repo_url} --mode project --color 06B6D4",
-            f"readme-gen https://github.com/{context['username']} --mode profile --dry-run",
-            "```",
-        ]
-    else:
-        snippet = ["```bash", project.get("run_command") or "# Add usage example", "```"]
-    return "\n".join([SECTION_HEADINGS["usage"], *snippet])
+    """Render the detected run command, or nothing when there is none."""
+    run_command = context["project"].get("run_command")
+    if not run_command:
+        return ""
+    return "\n".join([SECTION_HEADINGS["usage"], "", "```bash", run_command, "```"])
 
 
 def _render_tree(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
@@ -345,7 +314,7 @@ def _render_tree(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any])
     tree = context["project"].get("tree")
     if not tree:
         return ""
-    return "\n".join([SECTION_HEADINGS["tree"], "```text", tree, "```"])
+    return "\n".join([SECTION_HEADINGS["tree"], "", "```text", tree, "```"])
 
 
 def _render_contribute(context: dict[str, Any], _: dict[str, Any], __: dict[str, Any]) -> str:
@@ -354,6 +323,7 @@ def _render_contribute(context: dict[str, Any], _: dict[str, Any], __: dict[str,
     return "\n".join(
         [
             SECTION_HEADINGS["contribute"],
+            "",
             "1. Fork the repository.",
             f"2. Clone your fork of `{repo_url}`.",
             "3. Create a feature branch.",
@@ -367,9 +337,7 @@ def _render_contribute(context: dict[str, Any], _: dict[str, Any], __: dict[str,
 
 def _render_footer(context: dict[str, Any], built_urls: dict[str, Any]) -> str:
     """Render the closing footer block."""
-    if "footer" not in built_urls.get("capsule_footer_url", "") and not built_urls.get("capsule_footer_url"):
-        return ""
-    lines = ["<div align=\"center\">", f"![Footer]({built_urls['capsule_footer_url']})", f"![Views]({built_urls['views_counter_url']})", "</div>"]
-    if context.get("mode") == "project":
-        lines.append(f"<p align=\"center\">Generated for `{context['username']}/{context['repo']}`.</p>")
-    return "\n".join(lines)
+    lines = [f"![Footer]({built_urls['capsule_footer_url']})"]
+    if context["mode"] == "profile":
+        lines.extend(["", f"![Views]({built_urls['views_counter_url']})"])
+    return _centered(*lines)

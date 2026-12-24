@@ -1,4 +1,4 @@
-﻿"""Utility helpers for readme-ai-gen."""
+"""Utility helpers for readme-ai-gen."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ import base64
 import json
 import re
 import tomllib
-from datetime import datetime, timezone
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
-from typing import Any, Iterable, Mapping
-from urllib.parse import quote, quote_plus, urlparse
+from typing import Any
+from urllib.parse import quote, quote_plus, urlsplit
 
 from .config import (
     ALL_ICONS,
     DEFAULT_THEME,
-    LANGUAGE_COLORS,
+    ICON_ALIASES,
     LANGUAGE_ICON_MAP,
     PROFILE_SECTIONS_DEFAULT,
+    PROJECT_ONLY_SECTIONS,
     PROJECT_SECTIONS_DEFAULT,
     SECTION_ORDER,
     TECH_KEYWORDS,
@@ -50,20 +52,27 @@ class DependencyError(ReadmeGenError):
 
 def parse_github_url(url: str) -> tuple[str, str | None, str]:
     """Parse a GitHub profile or repository URL into username, repo, and mode."""
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"} or parsed.netloc not in {"github.com", "www.github.com"}:
+    try:
+        parsed = urlsplit(url.strip())
+        is_github = parsed.scheme in {"http", "https"} and parsed.netloc.lower() in {"github.com", "www.github.com"}
+    except ValueError:
+        is_github = False
+    if not is_github:
         raise URLParseError("Could not parse GitHub URL. Expected: https://github.com/username")
 
     parts = [part for part in parsed.path.split("/") if part]
     if not parts:
         raise URLParseError("Could not parse GitHub URL. Expected: https://github.com/username")
 
+    # Both names are used in API paths, so accept only the characters GitHub allows.
     username = parts[0]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", username):
+        raise URLParseError("That is not a valid GitHub username. Expected: https://github.com/username")
     if len(parts) == 1:
         return username, None, "profile"
 
     repo = parts[1].removesuffix(".git")
-    if not repo:
+    if repo in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", repo):
         raise URLParseError("For project mode, use: https://github.com/username/repo-name")
     return username, repo, "project"
 
@@ -120,14 +129,13 @@ def encode_typing_font(font: str) -> str:
 
 
 def encode_typing_line(text: str) -> str:
-    """Encode a line for the typing SVG service."""
-    return quote_plus(text)
+    """Encode a line for the typing SVG service, which uses semicolons as line separators."""
+    return quote_plus(text.replace(";", ","))
 
 
-def encode_badge_fragment(text: str, *, label: bool = False) -> str:
+def encode_badge_fragment(text: str) -> str:
     """Encode a badge label or value for shields.io."""
-    encoded = text.replace("_", "__") if label else text
-    encoded = encoded.replace("-", "--")
+    encoded = text.replace("_", "__").replace("-", "--")
     encoded = encoded.replace(" ", "_")
     return quote(encoded, safe="_")
 
@@ -149,7 +157,7 @@ def years_since(date_string: str | None) -> int:
     if not date_string:
         return 0
     created = datetime.fromisoformat(date_string.replace("Z", "+00:00"))
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return max(now.year - created.year - ((now.month, now.day) < (created.month, created.day)), 0)
 
 
@@ -164,9 +172,14 @@ def slugify_identifier(value: str) -> str:
 
 def ensure_url_scheme(value: str) -> str:
     """Ensure a URL string includes an HTTP scheme."""
-    if value.startswith(("http://", "https://", "mailto:")):
+    if value.lower().startswith(("http://", "https://", "mailto:")):
         return value
     return f"https://{value}"
+
+
+def markdown_link_target(value: str) -> str:
+    """Return a URL that cannot break out of a Markdown link or an HTML attribute."""
+    return quote(ensure_url_scheme(value.strip()), safe=":/?#@!$&*+,;=%~")
 
 
 def parse_bio(bio: str | None) -> dict[str, Any]:
@@ -188,18 +201,21 @@ def parse_bio(bio: str | None) -> dict[str, Any]:
             "creator",
             "hacker",
         ]
-        if role in lowered
+        if re.search(rf"\b{role}s?\b", lowered)
     ]
-    stack_keywords = [keyword.title() for keyword in TECH_KEYWORDS if keyword in lowered]
+    stack_keywords = [
+        label
+        for pattern, label in TECH_KEYWORDS.items()
+        if re.search(rf"(?<![\w-])(?:{pattern})(?![\w-])", text, re.IGNORECASE)
+    ]
 
     education_match = re.search(
-        r"((?:student|studying|alumn(?:us|a)|b\.tech|m\.tech|phd|msc|bs|ms)(?:[^|,.;])*)",
+        r"\b((?:(?i:student|studying|alumn(?:us|a|i)|b\.?tech|m\.?tech|ph\.?d|b\.?sc|m\.?sc)|BS|MS)\b[^|,.;]*)",
         text,
-        re.IGNORECASE,
     )
     education = {"summary": education_match.group(1).strip()} if education_match else None
 
-    ventures = dedupe_preserve_order(re.findall(r"@([A-Za-z0-9_-]+)", text))
+    ventures = dedupe_preserve_order(re.findall(r"(?<![\w.])@([A-Za-z0-9_-]+)", text))
 
     ask_me_about: list[str] = []
     ask_match = re.search(r"ask me about[:\s]+(.+?)(?:[.!]|$)", text, re.IGNORECASE)
@@ -213,7 +229,7 @@ def parse_bio(bio: str | None) -> dict[str, Any]:
     fun_fact = None
     for segment in re.split(r"[.!?]", text):
         candidate = segment.strip()
-        if candidate and any(token in candidate.lower() for token in ["coffee", "music", "build", "learn", "open source", "ship"]):
+        if re.search(r"\b(?:coffee|music|build\w*|learn\w*|open source|ship(?:s|ping)?)\b", candidate, re.IGNORECASE):
             fun_fact = candidate
             break
 
@@ -234,7 +250,7 @@ def extract_social_links(profile: Mapping[str, Any]) -> dict[str, str]:
     bio = str(profile.get("bio") or "")
     email = str(profile.get("email") or "").strip()
     if blog:
-        parsed = urlparse(ensure_url_scheme(blog))
+        parsed = urlsplit(ensure_url_scheme(blog))
         portfolio = parsed.netloc + parsed.path if parsed.netloc else blog
         links["portfolio"] = portfolio.strip("/")
     twitter_username = str(profile.get("twitter_username") or "").strip()
@@ -287,7 +303,7 @@ def count_lines(text: str) -> int:
 def strip_markdown_fences(text: str) -> str:
     """Remove wrapping Markdown code fences from model output."""
     stripped = text.strip()
-    if stripped.startswith("```") and stripped.endswith("```"):
+    if re.match(r"```(?:md|markdown)?\s*\n", stripped) and stripped.endswith("```"):
         lines = stripped.splitlines()
         return "\n".join(lines[1:-1]).strip()
     return stripped
@@ -310,13 +326,39 @@ def parse_requirements(text: str) -> list[str]:
     """Parse a requirements.txt style dependency list."""
     dependencies: list[str] = []
     for line in text.splitlines():
-        cleaned = line.strip()
-        if not cleaned or cleaned.startswith("#"):
-            continue
-        name = re.split(r"[<>=!~\[]", cleaned, maxsplit=1)[0].strip()
+        name = dependency_name(line)
         if name:
             dependencies.append(name)
     return dependencies
+
+
+def dependency_name(requirement: str) -> str | None:
+    """Return the package name of a Python requirement, or None for options, paths and URLs."""
+    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    if not match or re.match(r"\s*[A-Za-z0-9+.-]+://", requirement):
+        return None
+    return match.group(1)
+
+
+def pyproject_dependencies(pyproject: Mapping[str, Any]) -> list[str]:
+    """Return dependency names from PEP 621 or Poetry metadata."""
+    declared = as_table(pyproject, "project").get("dependencies")
+    names = [dependency_name(str(item)) for item in declared] if isinstance(declared, list) else []
+    poetry = as_table(as_table(pyproject, "tool"), "poetry")
+    names.extend(name for name in as_table(poetry, "dependencies") if name.lower() != "python")
+    return [name for name in names if name]
+
+
+def pyproject_scripts(pyproject: Mapping[str, Any]) -> list[str]:
+    """Return console script names from PEP 621 or Poetry metadata."""
+    poetry = as_table(as_table(pyproject, "tool"), "poetry")
+    return [*as_table(as_table(pyproject, "project"), "scripts"), *as_table(poetry, "scripts")]
+
+
+def as_table(data: Any, key: str) -> dict[str, Any]:
+    """Return a nested table, or an empty dict when it is missing or malformed."""
+    value = data.get(key) if isinstance(data, Mapping) else None
+    return value if isinstance(value, dict) else {}
 
 
 def parse_setup_console_scripts(text: str) -> list[str]:
@@ -333,18 +375,30 @@ def parse_make_targets(text: str) -> list[str]:
 
 
 def parse_package_json(text: str) -> dict[str, Any]:
-    """Parse package.json text safely."""
-    return json.loads(text)
+    """Parse package.json text, returning an empty dict when it is not a valid object."""
+    try:
+        parsed = json.loads(text.removeprefix("\ufeff"))
+    except (ValueError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def parse_pyproject_text(text: str) -> dict[str, Any]:
-    """Parse pyproject.toml text safely."""
-    return tomllib.loads(text)
+    """Parse pyproject.toml text, returning an empty dict when it is invalid."""
+    return _parse_toml(text)
 
 
 def parse_cargo_toml(text: str) -> dict[str, Any]:
-    """Parse Cargo.toml text safely."""
-    return tomllib.loads(text)
+    """Parse Cargo.toml text, returning an empty dict when it is invalid."""
+    return _parse_toml(text)
+
+
+def _parse_toml(text: str) -> dict[str, Any]:
+    """Parse TOML from a third-party repository without trusting it to be valid."""
+    try:
+        return tomllib.loads(text.removeprefix("\ufeff"))
+    except (tomllib.TOMLDecodeError, RecursionError):
+        return {}
 
 
 def parse_go_mod(text: str) -> dict[str, str | None]:
@@ -360,106 +414,136 @@ def parse_go_mod(text: str) -> dict[str, str | None]:
 def detect_project_type(project_data: Mapping[str, Any]) -> str:
     """Infer a high-level project type from parsed repository metadata."""
     package_json = project_data.get("package_json") or {}
-    pyproject = project_data.get("pyproject") or {}
-    entry_points = project_data.get("entry_points") or []
-    files = {path.lower() for path in project_data.get("files", [])}
+    scripts = as_table(package_json, "scripts")
+    files = {path.lower() for path in project_data.get("files") or []}
     dependencies = {
         dependency.lower()
-        for dependency in (
-            list(package_json.get("dependencies", {}).keys())
-            + list(package_json.get("devDependencies", {}).keys())
-            + project_data.get("requirements", [])
-            + list((pyproject.get("project") or {}).get("dependencies", []))
-        )
+        for dependency in [
+            *as_table(package_json, "dependencies"),
+            *as_table(package_json, "devDependencies"),
+            *(project_data.get("requirements") or []),
+            *pyproject_dependencies(project_data.get("pyproject") or {}),
+        ]
     }
 
-    if entry_points or package_json.get("bin"):
+    if project_data.get("entry_points") or package_json.get("bin"):
         return "CLI Tool"
-    if dependencies & {"react", "next", "nextjs", "vue", "angular", "svelte"} and package_json.get("scripts", {}).get("start"):
+    if dependencies & {"flutter", "react-native", "expo"} or files & {"pubspec.yaml", "android", "ios"}:
+        return "Mobile App"
+    if dependencies & {"react", "next", "nextjs", "vue", "angular", "@angular/core", "svelte"} and (
+        scripts.get("start") or scripts.get("dev")
+    ):
         return "Web App"
     if dependencies & {"fastapi", "flask", "django", "express"}:
         return "API Server"
     if dependencies & {"pandas", "numpy", "scikit-learn", "sklearn", "torch", "tensorflow", "jupyter"}:
         return "Data Science"
-    if dependencies & {"flutter", "react-native", "kotlin", "swift"} or any(token in " ".join(files) for token in ["android", "ios"]):
-        return "Mobile App"
+    if "index.html" in files:
+        return "Web App"
+    if files & {"src/main.rs", "main.go", "main.py", "app.py"}:
+        return "Application"
     return "Library/SDK"
 
 
-def infer_install_command(project_data: Mapping[str, Any]) -> str:
-    """Infer an installation command from parsed repository metadata."""
-    project_type = str(project_data.get("type") or "")
-    package_json = project_data.get("package_json") or {}
+def detect_package_manager(project_data: Mapping[str, Any]) -> str | None:
+    """Infer the package manager from lockfiles and manifests."""
+    files = set(project_data.get("files") or [])
     pyproject = project_data.get("pyproject") or {}
-    cargo = project_data.get("cargo") or {}
-    go_mod = project_data.get("go_mod") or {}
-
-    if package_json:
-        package_name = package_json.get("name") or project_data.get("name") or "package-name"
-        if project_type == "CLI Tool" and package_json.get("bin"):
-            return f"npm install -g {package_name}"
-        return "npm install"
+    if project_data.get("package_json"):
+        lockfiles = {"pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "bun.lock": "bun", "bun.lockb": "bun"}
+        return next((manager for lockfile, manager in lockfiles.items() if lockfile in files), "npm")
     if pyproject or project_data.get("requirements") or project_data.get("setup_py"):
-        project_meta = pyproject.get("project") or {}
-        package_name = project_meta.get("name") or project_data.get("name")
-        if project_type == "CLI Tool" and package_name:
-            return f"pip install {package_name}"
-        if project_data.get("requirements"):
-            return "pip install -r requirements.txt"
-        return "pip install -e ."
-    if cargo:
-        crate_name = (cargo.get("package") or {}).get("name")
-        return f"cargo install {crate_name}" if crate_name else "cargo build --release"
-    if go_mod.get("module"):
-        return f"go install {go_mod['module']}@latest"
-    return "See project documentation for installation steps"
+        if "uv.lock" in files:
+            return "uv"
+        return "poetry" if as_table(as_table(pyproject, "tool"), "poetry") else "pip"
+    if project_data.get("cargo"):
+        return "cargo"
+    if project_data.get("go_mod"):
+        return "go"
+    if "pubspec.yaml" in files:
+        return "flutter"
+    return None
+
+
+def infer_install_command(project_data: Mapping[str, Any]) -> str:
+    """Infer the command that installs dependencies in a fresh clone, or an empty string.
+
+    The commands work from the checkout: whether a package is published to a registry
+    cannot be told from the repository alone.
+    """
+    manager = detect_package_manager(project_data)
+    if manager == "pip":
+        if as_table(project_data.get("pyproject"), "project") or project_data.get("setup_py"):
+            return "pip install -e ."
+        return "pip install -r requirements.txt" if project_data.get("requirements") else ""
+    return {
+        "npm": "npm install",
+        "pnpm": "pnpm install",
+        "yarn": "yarn install",
+        "bun": "bun install",
+        "uv": "uv sync",
+        "poetry": "poetry install",
+        "cargo": "cargo build --release",
+        "go": "go build ./...",
+        "flutter": "flutter pub get",
+    }.get(manager or "", "")
 
 
 def infer_run_command(project_data: Mapping[str, Any]) -> str:
-    """Infer a run command from parsed repository metadata."""
+    """Infer a run command from parsed repository metadata, or an empty string."""
     package_json = project_data.get("package_json") or {}
-    scripts = package_json.get("scripts", {})
-    if scripts.get("dev"):
-        return "npm run dev"
-    if scripts.get("start"):
-        return "npm start"
-    if scripts.get("build") and project_data.get("type") == "Web App":
-        return "npm run build"
-    entry_points = project_data.get("entry_points") or []
-    if entry_points:
-        return entry_points[0].split("=")[0].strip()
-    if project_data.get("pyproject") or project_data.get("requirements") or project_data.get("setup_py"):
-        return "python -m <module>"
-    if project_data.get("cargo"):
+    scripts = as_table(package_json, "scripts")
+    files = set(project_data.get("files") or [])
+    manager = detect_package_manager(project_data)
+
+    if package_json:
+        for script in ("dev", "start"):
+            if scripts.get(script):
+                return f"{manager} run {script}"
+        if package_json.get("bin"):
+            return "npx ."
+    if manager in {"pip", "uv", "poetry"}:
+        prefix = "" if manager == "pip" else f"{manager} run "
+        entry_points = [entry.split("=")[0].strip() for entry in project_data.get("entry_points") or []]
+        if entry_points and re.fullmatch(r"[A-Za-z0-9._-]+", entry_points[0]):
+            return prefix + entry_points[0]
+        if "manage.py" in files:
+            return f"{prefix}python manage.py runserver"
+        for script in ("main.py", "app.py"):
+            if script in files:
+                return f"{prefix}python {script}"
+    if manager == "cargo" and ("src/main.rs" in files or (project_data.get("cargo") or {}).get("bin")):
         return "cargo run"
-    if project_data.get("go_mod"):
+    if manager == "go" and "main.go" in files:
         return "go run ."
-    make_targets = project_data.get("make_targets") or []
-    if "run" in make_targets:
+    if manager == "flutter":
+        return "flutter run"
+    if "run" in (project_data.get("make_targets") or []):
         return "make run"
-    return "See project documentation for usage details"
+    if files & {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}:
+        return "docker compose up"
+    return ""
+
+
+def resolve_icon(name: str) -> str:
+    """Map a technology name to its skillicons.dev name, leaving unknown names normalized."""
+    token = re.sub(r"[^a-z0-9+#]", "", name.lower())
+    return ICON_ALIASES.get(token, token)
+
+
+def main_languages(context: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return the ten most used languages, without traces below one percent in a project."""
+    minimum = 1 if context.get("mode") == "project" else 0
+    languages = sorted((context.get("languages") or {}).items(), key=lambda item: item[1]["percent"], reverse=True)
+    return {name: data for name, data in languages[:10] if data["percent"] >= minimum}
 
 
 def detect_icons_from_context(context: Mapping[str, Any]) -> list[str]:
     """Infer a reasonable default icon set from fetched profile and project data."""
-    icons: list[str] = []
-    for language in (context.get("languages") or {}).keys():
-        icon = LANGUAGE_ICON_MAP.get(language)
-        if icon:
-            icons.append(icon)
-    project = context.get("project") or {}
-    for item in project.get("stack", []):
-        token = str(item).lower().replace(" ", "")
-        for icon in ALL_ICONS:
-            if icon in token or token in icon:
-                icons.append(icon)
-                break
-    for keyword in context.get("bio_parsed", {}).get("stack_keywords", []):
-        token = keyword.lower().replace(" ", "")
-        for icon in ALL_ICONS:
-            if icon in token or token in icon:
-                icons.append(icon)
-                break
+    icons = [LANGUAGE_ICON_MAP.get(language, "") for language in main_languages(context)]
+    icons.extend(resolve_icon(str(item)) for item in (context.get("project") or {}).get("stack") or [])
+    if context.get("mode") != "project":
+        icons.extend(resolve_icon(keyword) for keyword in (context.get("bio_parsed") or {}).get("stack_keywords") or [])
     icons.extend(["git", "github"])
     return dedupe_preserve_order([icon for icon in icons if icon in ALL_ICONS])[:12]
 
@@ -477,32 +561,39 @@ def order_sections(sections: Iterable[str]) -> list[str]:
     return [section for section in SECTION_ORDER if section in selected]
 
 
-def build_repo_tree(paths: Iterable[str], max_depth: int = 3) -> str:
-    """Render a repository tree from a list of POSIX paths."""
-    skip_parts = {"node_modules", ".git", "__pycache__", "dist", ".next", ".cache", "venv"}
+def select_sections(requested: Iterable[str], mode: str) -> list[str]:
+    """Validate requested section names and return them in output order for a mode."""
+    names = list(requested)
+    unknown = [name for name in names if name not in SECTION_ORDER]
+    if unknown:
+        raise ValueError(f"Unknown section: {unknown[0][:40]}. Choose from: {', '.join(SECTION_ORDER)}")
+    if mode != "project":
+        names = [name for name in names if name not in PROJECT_ONLY_SECTIONS]
+    return order_sections({"header", *(names or get_default_sections(mode)), "footer"})
+
+
+def build_repo_tree(paths: Iterable[str], max_depth: int = 3, max_lines: int = 60) -> str:
+    """Render a repository tree, showing fewer levels when the full tree would be too long."""
+    skip_parts = {"node_modules", ".git", "__pycache__", "dist", ".next", ".cache", "venv", ".venv"}
     tree: dict[str, Any] = {}
 
     for raw_path in paths:
         pure = PurePosixPath(raw_path)
-        parts = [part for part in pure.parts if part not in skip_parts][:max_depth]
-        if not parts:
+        if skip_parts.intersection(pure.parts):
             continue
         node = tree
-        for part in parts:
+        for part in pure.parts[:max_depth]:
             node = node.setdefault(part, {})
 
     comments = {
-        "cli.py": "CLI entry point",
-        "config.py": "shared defaults and theme config",
-        "fetcher.py": "GitHub data collection",
-        "generator.py": "LLM prompt and API integration",
-        "renderer.py": "fetch + build + generation orchestration",
         "tests": "test suite",
+        "test": "test suite",
         "pyproject.toml": "packaging and dependency metadata",
+        "package.json": "scripts and dependencies",
         ".github": "automation and workflow files",
     }
 
-    def render(node: dict[str, Any], prefix: str = "") -> list[str]:
+    def render(node: dict[str, Any], depth: int, prefix: str = "") -> list[str]:
         lines: list[str] = []
         items = sorted(node.items(), key=lambda item: (bool(item[1]), item[0].lower()))
         for index, (name, child) in enumerate(items):
@@ -511,12 +602,18 @@ def build_repo_tree(paths: Iterable[str], max_depth: int = 3) -> str:
             if name in comments:
                 line += f"  # {comments[name]}"
             lines.append(line)
-            if child:
+            if child and depth > 1:
                 extension = "    " if index == len(items) - 1 else "│   "
-                lines.extend(render(child, prefix + extension))
+                lines.extend(render(child, depth - 1, prefix + extension))
         return lines
 
-    return "\n".join(render(tree))
+    for depth in range(max_depth, 0, -1):
+        lines = render(tree, depth)
+        if len(lines) <= max_lines:
+            return "\n".join(lines)
+    # Even the top level is too long. Directories say more about a project than loose files.
+    names = sorted(tree, key=lambda name: (not tree[name], name.startswith("."), name.lower()))
+    return "\n".join([*(f"├── {name}" for name in names[: max_lines - 1]), "└── ..."])
 
 
 def safe_excerpt(text: str | None, limit: int = 1200) -> str:

@@ -1,21 +1,23 @@
-﻿"""GitHub API data collection for readme-ai-gen."""
+"""GitHub API data collection for readme-ai-gen."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from .config import GITHUB_API, GITHUB_GRAPHQL, RAW_GITHUB, REQUEST_TIMEOUT, USER_AGENT
+from .config import GITHUB_API, GITHUB_GRAPHQL, LANGUAGE_COLORS, RAW_GITHUB, REQUEST_TIMEOUT, USER_AGENT
 from .utils import (
     GitHubAPIError,
+    as_table,
     build_repo_tree,
     decode_github_content,
     dedupe_preserve_order,
+    detect_package_manager,
     detect_project_type,
-    ensure_url_scheme,
     extract_env_vars,
     extract_social_links,
     infer_install_command,
@@ -23,42 +25,106 @@ from .utils import (
     infer_run_command,
     parse_bio,
     parse_cargo_toml,
-    parse_go_mod,
     parse_github_url,
+    parse_go_mod,
     parse_make_targets,
     parse_package_json,
     parse_pyproject_text,
     parse_requirements,
     parse_setup_console_scripts,
+    pyproject_dependencies,
+    pyproject_scripts,
     safe_excerpt,
     years_since,
 )
+
+RATE_LIMIT_MESSAGE = "GitHub API rate limit exceeded. Add GITHUB_TOKEN to .env for 5000 req/hour"
+MAX_REPO_PAGES = 5
+MAX_FILE_BYTES = 512 * 1024
+TREE_DEPTH = 3
+PROJECT_FILES = [
+    "package.json",
+    "requirements.txt",
+    "pyproject.toml",
+    "setup.py",
+    "Cargo.toml",
+    "go.mod",
+    "Makefile",
+    ".env.example",
+    "Dockerfile",
+    "docker-compose.yml",
+]
+PINNED_REPOS_QUERY = """
+query($login: String!) {
+  user(login: $login) {
+    pinnedItems(first: 6, types: REPOSITORY) {
+      nodes {
+        ... on Repository {
+          name
+          description
+          url
+          isPrivate
+          stargazerCount
+          forkCount
+          primaryLanguage { name }
+          owner { login }
+          repositoryTopics(first: 5) { nodes { topic { name } } }
+        }
+      }
+    }
+  }
+}
+"""
+CONTRIBUTIONS_QUERY = """
+query($login: String!) {
+  user(login: $login) {
+    contributionsCollection {
+      totalCommitContributions
+      totalPullRequestContributions
+      totalIssueContributions
+      totalRepositoryContributions
+      contributionCalendar { totalContributions }
+    }
+  }
+}
+"""
 
 
 class GitHubFetcher:
     """Fetch and normalize GitHub profile and repository data."""
 
-    def __init__(self, url: str, token: str | None = None):
-        """Parse the GitHub URL and initialize the async HTTP client."""
+    def __init__(self, url: str, token: str | None = None, *, allow_private: bool = True):
+        """Parse the GitHub URL and initialize the async HTTP client.
+
+        Set allow_private to False when the caller is not the owner of the token, so that
+        repositories only the token can see are reported as not found.
+        """
         username, repo, mode = parse_github_url(url)
         self.url = url.rstrip("/")
         self.username = username
         self.repo = repo
         self.mode = mode
         self.token = token
+        self.allow_private = allow_private
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": USER_AGENT,
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        self.client = httpx.AsyncClient(headers=headers, timeout=REQUEST_TIMEOUT)
-        self.status_callback: callable[[str], None] | None = None
+        self.client = httpx.AsyncClient(
+            headers=headers,
+            timeout=REQUEST_TIMEOUT,
+            follow_redirects=True,  # renamed users and repositories answer with a 301
+            max_redirects=3,
+        )
+        self.status_callback: Callable[[str], None] | None = None
         self._profile_cache: dict[str, Any] | None = None
         self._repos_cache: list[dict[str, Any]] | None = None
         self._repo_metadata_cache: dict[str, Any] | None = None
+        self._readme_path = "README.md"
 
-    async def __aenter__(self) -> "GitHubFetcher":
+    async def __aenter__(self) -> GitHubFetcher:
         """Return the fetcher for async context manager usage."""
         return self
 
@@ -75,61 +141,83 @@ class GitHubFetcher:
         if self.status_callback:
             self.status_callback(message)
 
-    async def _request_json(self, url: str, *, allow_404: bool = False) -> Any:
-        """Perform a JSON request against the GitHub API."""
+    async def _send(self, request: httpx.Request, missing_ok: tuple[int, ...] = (), *, limit: int | None = None) -> httpx.Response | None:
+        """Send a request and turn failures into GitHubAPIError. Return None for missing_ok statuses.
+
+        With a limit, at most that many bytes of the body are kept and the rest is not downloaded.
+        """
         try:
-            response = await self.client.get(url)
+            response = await self.client.send(request, stream=limit is not None)
+            if limit is not None:
+                response = await self._read_limited(response, limit)
         except httpx.RequestError as exc:
             raise GitHubAPIError("Could not reach GitHub API. Check your internet connection.") from exc
 
-        if response.status_code == 404 and allow_404:
+        status = response.status_code
+        if status in missing_ok:
             return None
-        if response.status_code == 404:
-            target = f"{self.username}/{self.repo}" if self.repo else self.username
-            raise GitHubAPIError(f"Repository/user not found at {self.url}", status_code=404)
-        if response.status_code == 401:
+        if status == 404:
+            raise self._not_found()
+        if status == 401:
             raise GitHubAPIError("Invalid GitHub token. Check GITHUB_TOKEN in .env", status_code=401)
-        if response.status_code == 403:
-            raise GitHubAPIError(
-                "GitHub API rate limit exceeded. Add GITHUB_TOKEN to .env for 5000 req/hour",
-                status_code=403,
-            )
-        if response.is_error:
-            message = response.text.strip() or response.reason_phrase
-            raise GitHubAPIError(message, status_code=response.status_code)
-        return response.json()
+        if status == 429 or (
+            status == 403
+            and (response.headers.get("x-ratelimit-remaining") == "0" or "rate limit" in response.text.lower())
+        ):
+            raise GitHubAPIError(RATE_LIMIT_MESSAGE, status_code=429)
+        if not response.is_success:
+            raise GitHubAPIError(f"GitHub returned HTTP {status} for {self.url}", status_code=status)
+        return response
 
-    async def _request_text(self, url: str, *, allow_404: bool = False) -> str | None:
-        """Perform a text request against a remote endpoint."""
+    @staticmethod
+    async def _read_limited(response: httpx.Response, limit: int) -> httpx.Response:
+        """Read the start of a streamed response and close the connection."""
+        body = bytearray()
         try:
-            response = await self.client.get(url)
-        except httpx.RequestError as exc:
-            raise GitHubAPIError("Could not reach GitHub API. Check your internet connection.") from exc
-        if response.status_code == 404 and allow_404:
-            return None
-        if response.is_error:
-            raise GitHubAPIError(response.text.strip() or response.reason_phrase, status_code=response.status_code)
-        return response.text
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) >= limit:
+                    break
+        finally:
+            await response.aclose()
+        headers = {name: value for name, value in response.headers.items() if name not in {"content-encoding", "content-length"}}
+        return httpx.Response(response.status_code, headers=headers, content=bytes(body[:limit]), request=response.request)
+
+    def _not_found(self) -> GitHubAPIError:
+        """Build the error for a repository or user that does not exist or is not visible."""
+        return GitHubAPIError(f"Repository/user not found at {self.url}", status_code=404)
+
+    async def _request_json(self, url: str, *, missing_ok: tuple[int, ...] = ()) -> Any:
+        """Perform a JSON request against the GitHub API."""
+        response = await self._send(self.client.build_request("GET", url), missing_ok)
+        return self._decode_json(response) if response else None
+
+    async def _request_raw_text(self, url: str) -> str | None:
+        """Fetch the start of a file from raw.githubusercontent.com, or None when it does not exist."""
+        request = self.client.build_request("GET", url)
+        if not self.allow_private:
+            request.headers.pop("Authorization", None)
+        response = await self._send(request, (404,), limit=MAX_FILE_BYTES)
+        return response.text if response else None
 
     async def _graphql(self, query: str) -> dict[str, Any]:
-        """Execute a GitHub GraphQL query."""
+        """Execute a GitHub GraphQL query for the requested user."""
         if not self.token:
             raise GitHubAPIError("GitHub GraphQL requires GITHUB_TOKEN.", status_code=401)
-        try:
-            response = await self.client.post(GITHUB_GRAPHQL, json={"query": query})
-        except httpx.RequestError as exc:
-            raise GitHubAPIError("Could not reach GitHub API. Check your internet connection.") from exc
-        if response.status_code == 401:
-            raise GitHubAPIError("Invalid GitHub token. Check GITHUB_TOKEN in .env", status_code=401)
-        if response.status_code == 403:
-            raise GitHubAPIError(
-                "GitHub API rate limit exceeded. Add GITHUB_TOKEN to .env for 5000 req/hour",
-                status_code=403,
-            )
-        payload = response.json()
-        if payload.get("errors"):
-            raise GitHubAPIError(payload["errors"][0].get("message", "GitHub GraphQL request failed."))
+        body = {"query": query, "variables": {"login": self.username}}
+        response = await self._send(self.client.build_request("POST", GITHUB_GRAPHQL, json=body))
+        payload = self._decode_json(response)
+        if payload.get("errors") or not (payload.get("data") or {}).get("user"):
+            raise GitHubAPIError("GitHub GraphQL request failed.")
         return payload["data"]
+
+    @staticmethod
+    def _decode_json(response: httpx.Response) -> Any:
+        """Decode a JSON body, reporting anything else as an API failure."""
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise GitHubAPIError("GitHub returned an unreadable response.") from exc
 
     async def fetch_all(self) -> dict[str, Any]:
         """Fetch the full context dict consumed by the builder and generator."""
@@ -144,16 +232,6 @@ class GitHubFetcher:
             self._profile_cache = profile
             self._repos_cache = repos
 
-            self._notify("Fetching pinned repos...")
-            pinned_repos = await self.fetch_pinned_repos()
-            self._notify("Analyzing language breakdown...")
-            languages = await self.fetch_language_breakdown()
-            self._notify("Fetching contribution data...")
-            contribution = await self.fetch_contribution_data()
-            self._notify("Scanning social links...")
-            social_links = await self.fetch_social_links()
-
-            repo_metadata: dict[str, Any] | None = None
             repo_contents: dict[str, Any] | None = None
             project_context: dict[str, Any] | None = None
             if self.mode == "project":
@@ -163,11 +241,19 @@ class GitHubFetcher:
                 repo_contents = await self.fetch_repo_contents()
                 project_context = self._build_project_context(repo_metadata, repo_contents)
 
+            self._notify("Analyzing languages, pinned repos and contributions...")
+            pinned_repos, languages, contribution, social_links = await asyncio.gather(
+                self.fetch_pinned_repos(),
+                self.fetch_language_breakdown(),
+                self.fetch_contribution_data(),
+                self.fetch_social_links(),
+            )
+
             self._notify("Fetching existing README...")
             existing_readme = await self.fetch_existing_readme()
 
             total_stars = sum(int(repo.get("stargazers_count") or 0) for repo in repos)
-            top_repos = self._top_repositories(repos)
+            top_repos = [self._summarize_repo(repo) for repo in self._top_repositories(repos)]
             all_topics = dedupe_preserve_order(
                 topic
                 for repo in repos
@@ -200,8 +286,8 @@ class GitHubFetcher:
                 "orgs": orgs,
                 "project": project_context,
                 "existing_readme": existing_readme,
-                "has_pypi": any("pypi" in (repo.get("name") or "").lower() or "pypi" in [topic.lower() for topic in repo.get("topics") or []] for repo in repos),
-                "has_npm": any("npm" in (repo.get("name") or "").lower() or "npm" in [topic.lower() for topic in repo.get("topics") or []] for repo in repos),
+                "has_pypi": self._mentions(repos, "pypi"),
+                "has_npm": self._mentions(repos, "npm"),
                 "repo_files": (repo_contents or {}).get("tree_paths", []),
                 "repo_readme_excerpt": safe_excerpt(existing_readme),
             }
@@ -216,35 +302,12 @@ class GitHubFetcher:
 
     async def fetch_pinned_repos(self) -> list[dict[str, Any]]:
         """Fetch pinned repositories, falling back to top-starred repos when needed."""
-        if not self._repos_cache:
+        if self._repos_cache is None:
             self._repos_cache = await self.fetch_all_repos()
 
         if self.token:
-            query = f'''
-            {{
-              user(login: "{self.username}") {{
-                pinnedItems(first: 6, types: REPOSITORY) {{
-                  nodes {{
-                    ... on Repository {{
-                      name
-                      description
-                      url
-                      stargazerCount
-                      forkCount
-                      primaryLanguage {{ name color }}
-                      owner {{ login }}
-                      repositoryTopics(first: 5) {{
-                        nodes {{ topic {{ name }} }}
-                      }}
-                    }}
-                  }}
-                }}
-              }}
-            }}
-            '''
             try:
-                payload = await self._graphql(query)
-                nodes = payload["user"]["pinnedItems"]["nodes"]
+                payload = await self._graphql(PINNED_REPOS_QUERY)
                 return [
                     {
                         "name": node.get("name"),
@@ -256,92 +319,61 @@ class GitHubFetcher:
                         "topics": [item["topic"]["name"] for item in node.get("repositoryTopics", {}).get("nodes", [])],
                         "owner": (node.get("owner") or {}).get("login", self.username),
                     }
-                    for node in nodes
+                    for node in payload["user"]["pinnedItems"]["nodes"]
+                    if node and (self.allow_private or not node.get("isPrivate"))
                 ]
             except GitHubAPIError:
                 pass
 
-        return [
-            {
-                "name": repo.get("name"),
-                "description": repo.get("description") or "",
-                "url": repo.get("html_url"),
-                "stars": int(repo.get("stargazers_count") or 0),
-                "forks": int(repo.get("forks_count") or 0),
-                "language": repo.get("language"),
-                "topics": repo.get("topics") or [],
-                "owner": ((repo.get("owner") or {}).get("login") or self.username),
-            }
-            for repo in self._top_repositories(self._repos_cache)
-        ]
+        return [self._summarize_repo(repo) for repo in self._top_repositories(self._repos_cache)]
 
     async def fetch_all_repos(self) -> list[dict[str, Any]]:
-        """Fetch up to 100 public repositories for the user."""
-        url = f"{GITHUB_API}/users/{self.username}/repos?per_page=100&sort=updated"
-        return await self._request_json(url)
+        """Fetch the user's public repositories, up to 500."""
+        repos: list[dict[str, Any]] = []
+        for page in range(1, MAX_REPO_PAGES + 1):
+            url = f"{GITHUB_API}/users/{self.username}/repos?per_page=100&sort=updated&page={page}"
+            batch = await self._request_json(url)
+            repos.extend(batch)
+            if len(batch) < 100:
+                break
+        return repos
 
     async def fetch_language_breakdown(self) -> dict[str, dict[str, Any]]:
-        """Aggregate language bytes and proficiency across the user's top repositories."""
-        if not self._repos_cache:
-            self._repos_cache = await self.fetch_all_repos()
-        repos = self._top_repositories(self._repos_cache, limit=10)
-        if not repos:
-            return {}
+        """Aggregate language bytes for the repository, or across the user's top repositories."""
+        if self.mode == "project":
+            urls = [f"{GITHUB_API}/repos/{self.username}/{self.repo}/languages"]
+        else:
+            if self._repos_cache is None:
+                self._repos_cache = await self.fetch_all_repos()
+            urls = [
+                f"{GITHUB_API}/repos/{(repo.get('owner') or {}).get('login', self.username)}/{repo['name']}/languages"
+                for repo in self._top_repositories(self._repos_cache, limit=10)
+                if repo.get("name")
+            ]
+        payloads = await asyncio.gather(*(self._request_json(url, missing_ok=(404,)) for url in urls))
 
         aggregate_bytes: dict[str, int] = {}
         repo_presence: dict[str, int] = {}
-        for repo in repos:
-            owner = (repo.get("owner") or {}).get("login", self.username)
-            repo_name = repo.get("name")
-            if not repo_name:
-                continue
-            url = f"{GITHUB_API}/repos/{owner}/{repo_name}/languages"
-            payload = await self._request_json(url, allow_404=True) or {}
-            for language, byte_count in payload.items():
+        for payload in payloads:
+            for language, byte_count in (payload or {}).items():
                 aggregate_bytes[language] = aggregate_bytes.get(language, 0) + int(byte_count)
-            for language in payload:
                 repo_presence[language] = repo_presence.get(language, 0) + 1
 
         total_bytes = sum(aggregate_bytes.values()) or 1
-        total_repos = max(len(repos), 1)
         breakdown: dict[str, dict[str, Any]] = {}
         for language, byte_count in sorted(aggregate_bytes.items(), key=lambda item: item[1], reverse=True):
-            percent = round((byte_count / total_bytes) * 100, 1)
-            presence_percent = (repo_presence.get(language, 0) / total_repos) * 100
+            presence_percent = (repo_presence[language] / len(urls)) * 100
             breakdown[language] = {
-                "percent": percent,
+                "percent": round((byte_count / total_bytes) * 100, 1),
                 "proficiency": infer_language_proficiency(presence_percent),
-                "hex": self._language_hex(language),
+                "hex": LANGUAGE_COLORS.get(language, "A855F7"),
             }
         return breakdown
 
     async def fetch_contribution_data(self) -> dict[str, Any]:
-        """Fetch contribution statistics from GitHub GraphQL."""
-        if not self.token:
-            return {
-                "totalCommitContributions": 0,
-                "totalPullRequestContributions": 0,
-                "totalIssueContributions": 0,
-                "totalRepositoryContributions": 0,
-                "contributionCalendar": {"totalContributions": 0},
-            }
-        query = f'''
-        {{
-          user(login: "{self.username}") {{
-            contributionsCollection {{
-              totalCommitContributions
-              totalPullRequestContributions
-              totalIssueContributions
-              totalRepositoryContributions
-              contributionCalendar {{
-                totalContributions
-              }}
-            }}
-          }}
-        }}
-        '''
+        """Fetch contribution statistics from GitHub GraphQL, or zeroes without access."""
         try:
-            payload = await self._graphql(query)
+            payload = await self._graphql(CONTRIBUTIONS_QUERY)
             return payload["user"]["contributionsCollection"]
         except GitHubAPIError:
             return {
@@ -355,7 +387,7 @@ class GitHubFetcher:
     async def fetch_organizations(self) -> list[dict[str, Any]]:
         """Fetch organizations the user belongs to."""
         url = f"{GITHUB_API}/users/{self.username}/orgs"
-        payload = await self._request_json(url, allow_404=True) or []
+        payload = await self._request_json(url, missing_ok=(404,)) or []
         return [
             {
                 "login": org.get("login"),
@@ -375,35 +407,24 @@ class GitHubFetcher:
         """Fetch repository file contents and a shallow directory tree for project mode."""
         if self.mode != "project" or not self.repo:
             return {}
-        metadata = self._repo_metadata_cache or await self.fetch_repo_metadata()
-        branch = metadata.get("default_branch") or "main"
-        root_url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/contents?ref={branch}"
-        root_listing = await self._request_json(root_url)
-        root_entries = {entry["name"].lower(): entry for entry in root_listing}
-        known_paths = [
-            "package.json",
-            "requirements.txt",
-            "pyproject.toml",
-            "setup.py",
-            "Cargo.toml",
-            "go.mod",
-            "Makefile",
-            ".env.example",
-            "Dockerfile",
-            "docker-compose.yml",
-        ]
-        files: dict[str, str | None] = {}
-        for path in known_paths:
-            entry = root_entries.get(path.lower())
-            files[path] = await self._fetch_repo_file(entry["path"], branch) if entry else None
-
-        workflows_url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/contents/.github/workflows?ref={branch}"
-        workflows = await self._request_json(workflows_url, allow_404=True) or []
-        tree_paths = await self._walk_contents("", branch, depth=0, max_depth=2)
+        # One recursive call instead of one per directory. An empty repository answers 404 or 409.
+        url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/git/trees/HEAD?recursive=1"
+        listing = await self._request_json(url, missing_ok=(404, 409)) or {}
+        entries = [entry for entry in listing.get("tree") or [] if entry.get("path")]
+        blobs = {
+            entry["path"].lower(): entry["path"]
+            for entry in entries
+            if entry.get("type") == "blob" and int(entry.get("size") or 0) <= MAX_FILE_BYTES
+        }
+        self._readme_path = blobs.get("readme.md", self._readme_path)
+        contents = await asyncio.gather(
+            *(self._fetch_repo_file(blobs[path.lower()]) for path in PROJECT_FILES if path.lower() in blobs)
+        )
+        found = iter(contents)
         return {
-            "files": files,
-            "has_ci": any(item.get("name", "").endswith((".yml", ".yaml")) for item in workflows),
-            "tree_paths": dedupe_preserve_order(tree_paths),
+            "files": {path: next(found) if path.lower() in blobs else None for path in PROJECT_FILES},
+            "has_ci": any(path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml")) for path in blobs),
+            "tree_paths": [entry["path"] for entry in entries if entry["path"].count("/") < TREE_DEPTH],
         }
 
     async def fetch_repo_metadata(self) -> dict[str, Any]:
@@ -412,13 +433,15 @@ class GitHubFetcher:
             return {}
         repo_url = f"{GITHUB_API}/repos/{self.username}/{self.repo}"
         payload = await self._request_json(repo_url)
+        if payload.get("private") and not self.allow_private:
+            raise self._not_found()
         release_url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/releases/latest"
-        latest_release = await self._request_json(release_url, allow_404=True) or {}
+        latest_release = await self._request_json(release_url, missing_ok=(404,)) or {}
         commits_url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/commits?per_page=1"
-        commits = await self._request_json(commits_url, allow_404=True) or []
+        commits = await self._request_json(commits_url, missing_ok=(404, 409)) or []
         payload["latest_release"] = latest_release.get("tag_name")
         payload["last_commit_date"] = (
-            commits[0].get("commit", {}).get("author", {}).get("date")
+            ((commits[0].get("commit") or {}).get("author") or {}).get("date")
             if commits
             else None
         )
@@ -436,38 +459,19 @@ class GitHubFetcher:
             candidates = [(self.username, branch) for branch in ["main", "master"]]
 
         for repo_name, branch in candidates:
-            raw_url = f"{RAW_GITHUB}/{self.username}/{repo_name}/{branch}/README.md"
-            text = await self._request_text(raw_url, allow_404=True)
+            raw_url = f"{RAW_GITHUB}/{self.username}/{repo_name}/{quote(branch)}/{self._readme_path}"
+            text = await self._request_raw_text(raw_url)
             if text:
                 return text
         return None
 
-    async def _fetch_repo_file(self, path: str, branch: str) -> str | None:
+    async def _fetch_repo_file(self, path: str) -> str | None:
         """Fetch and decode a single repository file from the contents API."""
-        url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/contents/{quote(path, safe='/')}?ref={branch}"
-        payload = await self._request_json(url, allow_404=True)
+        url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/contents/{quote(path, safe='/')}"
+        payload = await self._request_json(url, missing_ok=(404,))
         if not payload or isinstance(payload, list):
             return None
         return decode_github_content(payload)
-
-    async def _walk_contents(self, path: str, branch: str, *, depth: int, max_depth: int) -> list[str]:
-        """Walk repository contents up to a bounded depth for structure rendering."""
-        suffix = f"/{quote(path, safe='/')}" if path else ""
-        url = f"{GITHUB_API}/repos/{self.username}/{self.repo}/contents{suffix}?ref={branch}"
-        payload = await self._request_json(url, allow_404=True)
-        if not payload:
-            return []
-        if isinstance(payload, dict):
-            return [payload.get("path", path)]
-        output: list[str] = []
-        for item in payload:
-            item_path = item.get("path")
-            if not item_path:
-                continue
-            output.append(item_path)
-            if item.get("type") == "dir" and depth < max_depth:
-                output.extend(await self._walk_contents(item_path, branch, depth=depth + 1, max_depth=max_depth))
-        return output
 
     def _build_project_context(self, metadata: dict[str, Any], repo_contents: dict[str, Any]) -> dict[str, Any]:
         """Normalize project-specific metadata into the shared context format."""
@@ -477,16 +481,14 @@ class GitHubFetcher:
         cargo = parse_cargo_toml(files["Cargo.toml"]) if files.get("Cargo.toml") else {}
         go_mod = parse_go_mod(files["go.mod"]) if files.get("go.mod") else {}
         requirements = parse_requirements(files["requirements.txt"]) if files.get("requirements.txt") else []
-        entry_points = parse_setup_console_scripts(files["setup.py"]) if files.get("setup.py") else []
+        entry_points = pyproject_scripts(pyproject)
+        if files.get("setup.py"):
+            entry_points.extend(parse_setup_console_scripts(files["setup.py"]))
         make_targets = parse_make_targets(files["Makefile"]) if files.get("Makefile") else []
         env_vars = extract_env_vars(files[".env.example"]) if files.get(".env.example") else []
 
         project_data = {
-            "name": package_json.get("name")
-            or (pyproject.get("project") or {}).get("name")
-            or (cargo.get("package") or {}).get("name")
-            or metadata.get("name")
-            or self.repo,
+            "name": metadata.get("name") or self.repo,
             "package_json": package_json,
             "pyproject": pyproject,
             "cargo": cargo,
@@ -500,43 +502,45 @@ class GitHubFetcher:
         project_type = detect_project_type(project_data)
         project_data["type"] = project_type
 
-        dependencies = dedupe_preserve_order(
-            list(package_json.get("dependencies", {}).keys())
-            + list(package_json.get("devDependencies", {}).keys())
-            + requirements
-            + [dep.split()[0] for dep in (pyproject.get("project") or {}).get("dependencies", [])]
-        )
+        npm_dependencies = [
+            *as_table(package_json, "dependencies"),
+            *(name for name in as_table(package_json, "devDependencies") if not name.startswith("@types/")),
+        ]
         stack = dedupe_preserve_order(
-            [metadata.get("language")] + dependencies + (metadata.get("topics") or [])
+            [metadata.get("language"), *npm_dependencies, *requirements, *pyproject_dependencies(pyproject)]
         )
-        runtime_version = (
-            ((pyproject.get("project") or {}).get("requires-python"))
-            or ((package_json.get("engines") or {}).get("node"))
-            or go_mod.get("go_version")
-            or ((cargo.get("package") or {}).get("rust-version"))
+        known = {item.lower() for item in stack}
+        stack.extend(topic for topic in metadata.get("topics") or [] if topic.lower() not in known)
+
+        python_project = as_table(pyproject, "project")
+        cargo_package = as_table(cargo, "package")
+        runtime_version = _first_string(
+            python_project.get("requires-python"),
+            as_table(package_json, "engines").get("node"),
+            go_mod.get("go_version"),
+            cargo_package.get("rust-version"),
         )
-        version = (
-            metadata.get("latest_release")
-            or package_json.get("version")
-            or (pyproject.get("project") or {}).get("version")
-            or (cargo.get("package") or {}).get("version")
+        version = _first_string(
+            metadata.get("latest_release"),
+            package_json.get("version"),
+            python_project.get("version"),
+            cargo_package.get("version"),
         )
         license_name = (metadata.get("license") or {}).get("name") or "No license specified"
-        description = (
-            metadata.get("description")
-            or package_json.get("description")
-            or (pyproject.get("project") or {}).get("description")
-            or (cargo.get("package") or {}).get("description")
-            or ""
+        description = _first_string(
+            metadata.get("description"),
+            package_json.get("description"),
+            python_project.get("description"),
+            cargo_package.get("description"),
         )
         return {
             "name": metadata.get("name") or self.repo,
-            "description": description,
+            "description": description or "",
             "version": version,
             "license": license_name,
             "topics": metadata.get("topics") or [],
             "type": project_type,
-            "stack": [item for item in stack if item][:12],
+            "stack": stack[:12],
             "install_command": infer_install_command(project_data),
             "run_command": infer_run_command(project_data),
             "env_vars": env_vars,
@@ -548,29 +552,38 @@ class GitHubFetcher:
             "stars": int(metadata.get("stargazers_count") or 0),
             "default_branch": metadata.get("default_branch") or "main",
             "runtime_version": runtime_version,
-            "package_manager": self._package_manager(project_data),
+            "package_manager": detect_package_manager(project_data),
             "tree": build_repo_tree(repo_contents.get("tree_paths") or []),
             "entry_points": entry_points,
         }
 
     def _top_repositories(self, repos: list[dict[str, Any]], limit: int = 6) -> list[dict[str, Any]]:
-        """Return repositories sorted by stargazers count."""
-        return sorted(repos, key=lambda repo: int(repo.get("stargazers_count") or 0), reverse=True)[:limit]
+        """Return the most starred repositories, ignoring forks unless there is nothing else."""
+        candidates = [repo for repo in repos if not repo.get("fork")] or repos
+        return sorted(candidates, key=lambda repo: int(repo.get("stargazers_count") or 0), reverse=True)[:limit]
 
-    def _language_hex(self, language: str) -> str:
-        """Return a shields-friendly hex color for a language name."""
-        from .config import LANGUAGE_COLORS
+    @staticmethod
+    def _mentions(repos: list[dict[str, Any]], word: str) -> bool:
+        """Return True when a repository name or topic refers to the word."""
+        return any(
+            word in (repo.get("name") or "").lower() or word in (topic.lower() for topic in repo.get("topics") or [])
+            for repo in repos
+        )
 
-        return LANGUAGE_COLORS.get(language, "A855F7")
+    def _summarize_repo(self, repo: dict[str, Any]) -> dict[str, Any]:
+        """Normalize a REST repository payload into the shape used by the renderers."""
+        return {
+            "name": repo.get("name"),
+            "description": repo.get("description") or "",
+            "url": repo.get("html_url"),
+            "stars": int(repo.get("stargazers_count") or 0),
+            "forks": int(repo.get("forks_count") or 0),
+            "language": repo.get("language"),
+            "topics": repo.get("topics") or [],
+            "owner": (repo.get("owner") or {}).get("login") or self.username,
+        }
 
-    def _package_manager(self, project_data: dict[str, Any]) -> str | None:
-        """Infer the dominant package manager for project mode."""
-        if project_data.get("package_json"):
-            return "npm"
-        if project_data.get("pyproject") or project_data.get("requirements") or project_data.get("setup_py"):
-            return "pip"
-        if project_data.get("cargo"):
-            return "cargo"
-        if project_data.get("go_mod"):
-            return "go"
-        return None
+
+def _first_string(*values: Any) -> str | None:
+    """Return the first non-empty string, skipping tables such as Cargo's version.workspace."""
+    return next((value for value in values if isinstance(value, str) and value), None)

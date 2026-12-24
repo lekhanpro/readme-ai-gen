@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Generate premium GitHub READMEs from any URL using AI"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "lekhan" }]
 keywords = ["readme", "github", "ai", "cli", "generator", "markdown"]
 classifiers = [
@@ -16,7 +16,10 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Documentation",
     "Topic :: Utilities",
 ]
@@ -25,16 +28,30 @@ dependencies = [
     "httpx>=0.27",
     "rich>=13.0",
     "python-dotenv>=1.0",
-    "google-generativeai>=0.7",
-    "openai>=1.30",
     "questionary>=2.0",
     "pyperclip>=1.8",
 ]
+
+[dependency-groups]
+dev = ["ruff>=0.12"]
 
 [project.scripts]
 readme-gen = "readme_ai_gen.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/lekhan/readme-ai-gen"
-Repository = "https://github.com/lekhan/readme-ai-gen"
-Issues = "https://github.com/lekhan/readme-ai-gen/issues"
+Homepage = "https://github.com/lekhanpro/readme-ai-gen"
+Repository = "https://github.com/lekhanpro/readme-ai-gen"
+Issues = "https://github.com/lekhanpro/readme-ai-gen/issues"
+
+[tool.hatch.build.targets.sdist]
+include = ["/readme_ai_gen", "/api", "/tests", "/README.md", "/LICENSE"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["readme_ai_gen"]
+
+[tool.ruff]
+line-length = 180
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP"]
