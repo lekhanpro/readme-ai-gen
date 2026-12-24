@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from readme_ai_gen.generator import ReadmeGenerator, build_user_prompt
+import httpx
 
+from readme_ai_gen.generator import ReadmeGenerator, build_user_prompt
+from readme_ai_gen.utils import LLMError
+from tests.support import fake_http
 
 CONTEXT = {
     "mode": "project",
@@ -150,6 +154,43 @@ class GeneratorTestCase(unittest.IsolatedAsyncioTestCase):
         output = await generator.generate(CONTEXT, fallback_config, BUILT_URLS, "gemini")
         self.assertIn("# About", output)
         self.assertIn("https://capsule-render.vercel.app/api?type=venom", output)
+
+
+class ProviderRequestTestCase(unittest.IsolatedAsyncioTestCase):
+    """Validate the HTTP requests sent to each provider."""
+
+    async def generate(self, provider: str, response: httpx.Response) -> str:
+        """Generate with one provider and record the request."""
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            self.request = request
+            return response
+
+        generator = ReadmeGenerator(**{f"{provider}_api_key": "key"})
+        with fake_http(upstream):
+            return await generator.generate(CONTEXT, CONFIG, BUILT_URLS, provider)
+
+    async def test_openai_compatible_providers(self) -> None:
+        for provider, host, key in (("openai", "api.openai.com", "key"), ("groq", "api.groq.com", "key"), ("nvidia", "integrate.api.nvidia.com", "nvapi-key")):
+            with self.subTest(provider=provider):
+                reply = httpx.Response(200, json={"choices": [{"message": {"content": "<think>plan</think>\n# Title"}}]})
+                self.assertEqual(await self.generate(provider, reply), "# Title")
+                self.assertEqual(self.request.url.host, host)
+                self.assertEqual(self.request.headers["Authorization"], f"Bearer {key}")
+                self.assertEqual([message["role"] for message in json.loads(self.request.content)["messages"]], ["system", "user"])
+
+    async def test_gemini(self) -> None:
+        reply = httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "plan", "thought": True}, {"text": "# Title"}]}}]})
+        self.assertEqual(await self.generate("gemini", reply), "# Title")
+        self.assertTrue(self.request.url.path.endswith(":generateContent"))
+        self.assertEqual(self.request.headers["x-goog-api-key"], "key")
+        self.assertNotIn("key=", str(self.request.url))
+
+    async def test_failures_become_llm_errors(self) -> None:
+        for reply in (httpx.Response(410, text="gone"), httpx.Response(200, text="<html>"), httpx.Response(200, json={}), httpx.Response(200, json=[])):
+            for provider in ("gemini", "groq"):
+                with self.subTest(provider=provider, reply=reply), self.assertRaises(LLMError):
+                    await self.generate(provider, reply)
 
 
 if __name__ == "__main__":
